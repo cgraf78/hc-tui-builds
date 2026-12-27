@@ -64,12 +64,32 @@ def git(cwd: Path, *args: str, stdin: bytes | None = None) -> bytes:
     return result.stdout
 
 
+def remote_tag(repo: Path, remote: str, ref: str) -> str | None:
+    """Resolve an exact remote tag, returning None only for a successful empty lookup."""
+    peeled = f"{ref}^{{}}"
+    # Git's default successful empty response distinguishes a missing
+    # ref from network/authentication failures. The GitHub commits API
+    # can report a missing tag as HTTP 422 rather than HTTP 404.
+    rows = git(repo, "ls-remote", "--tags", remote, ref, peeled).decode().splitlines()
+    if not rows:
+        return None
+    refs = {}
+    for row in rows:
+        fields = row.split("\t")
+        if len(fields) != 2:
+            raise BuildError(f"malformed remote tag response for {ref}")
+        oid, name = fields
+        if not SHA.fullmatch(oid) or name not in (ref, peeled) or name in refs:
+            raise BuildError(f"malformed remote tag response for {ref}")
+        refs[name] = oid
+    if ref not in refs:
+        raise BuildError(f"remote tag response lacks its direct ref for {ref}")
+    return refs.get(peeled, refs[ref])
+
+
 def require_tag(repo: Path, remote: str, ref: str, expected: str) -> None:
     """Verify the remote tag, peeling it when annotated."""
-    peeled = f"{ref}^{{}}"
-    rows = git(repo, "ls-remote", "--exit-code", remote, ref, peeled).decode().splitlines()
-    refs = {name: oid for oid, name in (row.split("\t", 1) for row in rows)}
-    if refs.get(peeled, refs.get(ref)) != expected:
+    if remote_tag(repo, remote, ref) != expected:
         raise BuildError(f"remote {ref} is not at the verified recipe commit {expected}")
 
 
@@ -344,6 +364,8 @@ def main() -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("plan")
     commands.add_parser("check-tag")
+    tag = commands.add_parser("resolve-tag")
+    tag.add_argument("tag")
     preparation = commands.add_parser("prepare")
     preparation.add_argument("dest", type=Path)
     preparation.add_argument("--candidate-base")
@@ -376,6 +398,10 @@ def main() -> int:
         elif args.command == "check-tag":
             head = git(ROOT, "rev-parse", "HEAD").decode().strip()
             require_tag(ROOT, "origin", f"refs/tags/{plan['release']}", head)
+        elif args.command == "resolve-tag":
+            if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+-[a-z0-9]+(?:[.-][a-z0-9]+)*", args.tag):
+                raise BuildError("invalid downstream release tag")
+            print(remote_tag(ROOT, "origin", f"refs/tags/{args.tag}") or "")
         elif args.command == "prepare":
             print(prepare(plan, args.dest.absolute(), candidate_base=args.candidate_base))
         elif args.command == "package":

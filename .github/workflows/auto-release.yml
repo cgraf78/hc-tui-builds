@@ -137,15 +137,7 @@ jobs:
             echo "upstream_ghostty=$upstream_ghostty"
           } >> "$GITHUB_OUTPUT"
           release_tag=$(jq -er .release_tag <<< "$decision")
-          tag_sha=''
-          if ! tag_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs%2Ftags%2F$release_tag" \
-              --jq .sha 2> "$RUNNER_TEMP/tag.err"); then
-            if ! grep -q 'HTTP 404' "$RUNNER_TEMP/tag.err"; then
-              cat "$RUNNER_TEMP/tag.err" >&2
-              exit 1
-            fi
-            tag_sha=''
-          fi
+          tag_sha=$(python3 scripts/build.py resolve-tag "$release_tag")
           if [[ $action == new && -n $tag_sha ]]; then
             # A pre-existing tag for the derived release is manual or
             # stale state. Fail before building or moving the pin,
@@ -342,14 +334,18 @@ jobs:
           set -euo pipefail
           gh auth setup-git --hostname github.com
           git fetch -q origin main
+          # The policy for this run comes from the trusted base selected
+          # by decide. A resumed historical lock commit can predate a
+          # policy fix, so keep the current policy and exact build tree in
+          # separate checkouts.
+          git merge-base --is-ancestor "$BASE_SHA" refs/remotes/origin/main
+          policy_root="$RUNNER_TEMP/promotion-policy"
+          git worktree add --detach "$policy_root" "$BASE_SHA"
           if [[ $ACTION == resume ]]; then
             git merge-base --is-ancestor "$BUILD_REF" refs/remotes/origin/main
             git show refs/remotes/origin/main:build.lock | cmp -s - build.lock
           else
-            # Run the check sourced from the trusted base, before executing
-            # any script from the candidate branch.
-            git show "$BASE_SHA:scripts/check-candidate.sh" > "$RUNNER_TEMP/check-candidate.sh"
-            bash "$RUNNER_TEMP/check-candidate.sh" "$BASE_SHA" "$BUILD_REF"
+            bash "$policy_root/scripts/check-candidate.sh" "$BASE_SHA" "$BUILD_REF"
           fi
           test "$(jq -er .release build.lock)" = "$RELEASE_TAG"
           test "$(jq -er .publisher build.lock)" = "$GITHUB_REPOSITORY_OWNER"
@@ -361,7 +357,8 @@ jobs:
           # while this build ran, and main may have moved. A covered
           # release is a no-op success; a moved main fails visibly and
           # the next daily run re-decides from the new base.
-          upstream_url=$(python3 -c 'import sys; sys.path.insert(0, "scripts"); import build; print(build.UPSTREAM)')
+          policy_root="$RUNNER_TEMP/promotion-policy"
+          upstream_url=$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import build; print(build.UPSTREAM)' "$policy_root/scripts")
           upstream_repo=${upstream_url#https://github.com/}
           upstream_repo=${upstream_repo%.git}
           if ! gh api "repos/$upstream_repo/releases/latest" \
@@ -374,13 +371,9 @@ jobs:
             --jq '.[]' | jq -s '.' > "$RUNNER_TEMP/downstream.json"
           # Decide from the pre-promotion lock on the base commit so the
           # classification matches the one that started this run.
-          git show "$BASE_SHA:build.lock" > "$RUNNER_TEMP/base.lock"
-          cp build.lock "$RUNNER_TEMP/build.lock"
-          cp "$RUNNER_TEMP/base.lock" build.lock
-          decision=$(python3 scripts/release_policy.py decide \
+          decision=$(python3 "$policy_root/scripts/release_policy.py" decide \
             --upstream-json "$RUNNER_TEMP/upstream.json" \
             --downstream-json "$RUNNER_TEMP/downstream.json")
-          cp "$RUNNER_TEMP/build.lock" build.lock
           echo "$decision"
           if [[ $(jq -er .action <<< "$decision") == none ]]; then
             if [[ -n $CANDIDATE_BRANCH ]]; then
@@ -396,7 +389,7 @@ jobs:
           fi
           test "$(jq -er .release_tag <<< "$decision")" = "$RELEASE_TAG"
           test "$(jq -er .upstream_tag <<< "$decision")" = "$UPSTREAM_TAG"
-          pins=$(bash scripts/upstream-pins.sh "$UPSTREAM_TAG")
+          pins=$(bash "$policy_root/scripts/upstream-pins.sh" "$UPSTREAM_TAG")
           read -r live_upstream_commit live_upstream_ghostty <<< "$pins"
           test "$live_upstream_commit" = "$UPSTREAM_COMMIT"
           test "$live_upstream_ghostty" = "$UPSTREAM_GHOSTTY"
@@ -406,10 +399,8 @@ jobs:
           main_sha=$(git rev-parse refs/remotes/origin/main)
           # Verify the tag state before moving main: a conflicting tag
           # must fail with the pin untouched.
-          tag_sha=''
-          tag_ref=$(git ls-remote origin "refs/tags/$RELEASE_TAG")
-          if [[ -n $tag_ref ]]; then
-            tag_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs%2Ftags%2F$RELEASE_TAG" --jq .sha)
+          tag_sha=$(python3 "$policy_root/scripts/build.py" resolve-tag "$RELEASE_TAG")
+          if [[ -n $tag_sha ]]; then
             test "$tag_sha" = "$BUILD_REF"
           fi
           promote_main=false
@@ -419,7 +410,7 @@ jobs:
               exit 1
             fi
             # The candidate must be exactly one lock commit on the base.
-            bash "$RUNNER_TEMP/check-candidate.sh" "$BASE_SHA" "$BUILD_REF"
+            bash "$policy_root/scripts/check-candidate.sh" "$BASE_SHA" "$BUILD_REF"
             if [[ $main_sha == "$BASE_SHA" ]]; then
               promote_main=true
             fi
