@@ -99,6 +99,28 @@ class HcTuiTests(unittest.TestCase):
             with self.assertRaisesRegex(build.BuildError, "malformed remote tag"):
                 build.remote_tag(self.root, "origin", ref)
 
+    def test_resolver_runs_from_trusted_policy_worktree_with_own_origin(self):
+        remote = self.source_fixture()
+        tag = "v0.0.0-fixture.1"
+        self.git(remote, "tag", "-a", tag, "-m", "fixture tag")
+        policy = self.root / "policy-source"
+        self.create_repo(policy)
+        (policy / "scripts").mkdir()
+        (policy / "scripts/build.py").write_bytes(Path(build.__file__).read_bytes())
+        (policy / "build.lock").write_bytes((build.ROOT / "build.lock").read_bytes())
+        self.git(policy, "add", ".")
+        self.git(policy, "commit", "-qm", "policy source")
+        self.git(policy, "remote", "add", "origin", remote.as_uri())
+        trusted = self.root / "trusted-policy"
+        self.git(policy, "worktree", "add", "-q", "--detach", str(trusted), "HEAD")
+        result = subprocess.check_output(
+            [sys.executable, str(trusted / "scripts/build.py"), "resolve-tag", tag],
+            cwd=self.root,
+            text=True,
+            timeout=10,
+        ).strip()
+        self.assertEqual(result, self.plan["upstream"]["commit"])
+
     def git(self, repo, *args):
         return subprocess.check_output(
             ["git", "-C", str(repo), "-c", "core.hooksPath=/dev/null", *args],
