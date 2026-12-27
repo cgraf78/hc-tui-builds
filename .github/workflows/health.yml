@@ -1,0 +1,78 @@
+name: Upstream health
+
+on:
+  schedule:
+    - cron: '27 5 * * *'
+  workflow_dispatch:
+    inputs:
+      require_head_replay:
+        description: Fail if patches do not replay on development HEAD
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  pinned:
+    name: Verify pinned source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - run: python3 scripts/build.py prepare .source
+
+  upstream:
+    name: Inspect upstream and replay candidate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Report release and patch state
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          {
+            echo '## Upstream releases and active patches'
+            gh release list --repo followcat/hc-tui --limit 6 --json tagName,isPrerelease \
+              --jq '.[] | "- " + .tagName + (if .isPrerelease then " (preview)" else " (stable)" end)'
+            jq -r '.local_patches[] | "- " + .file + ": " + .sha256' build.lock
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Try patches on current upstream HEAD without publishing
+        env:
+          REQUIRE_HEAD_REPLAY: ${{ inputs.require_head_replay }}
+        run: |-
+          set -euo pipefail
+          base=$(git ls-remote --exit-code https://github.com/followcat/hc-tui.git HEAD | cut -f1)
+          : > "$RUNNER_TEMP/advisories.txt"
+          printf '## Candidate upstream commit %s\n' "$base" >> "$GITHUB_STEP_SUMMARY"
+          if python3 scripts/build.py prepare .candidate --candidate-base "$base"; then
+            echo 'Patches replay cleanly. The fleet selection was not changed.' >> "$GITHUB_STEP_SUMMARY"
+          else
+            rc=$?
+            # build.py reserves 3 for a patch that cannot replay on a candidate.
+            if [[ $rc != 3 ]]; then
+              echo 'Candidate check failed before a patch conflict could be established.' >> "$GITHUB_STEP_SUMMARY"
+              exit "$rc"
+            fi
+            echo 'Development HEAD has patch drift. Review and rebase before adopting it.' >> "$GITHUB_STEP_SUMMARY"
+            message="Upstream patch drift on development HEAD $base. Review before adopting it."
+            printf '%s\n' "$message" > "$RUNNER_TEMP/advisories.txt"
+            echo "::warning title=hc-tui upstream patch drift::$message"
+            if [[ ${REQUIRE_HEAD_REPLAY:-false} == true ]]; then
+              exit "$rc"
+            fi
+          fi
+      - name: Publish scheduled CI advisory state
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: ci-advisory-v1
+          path: ${{ runner.temp }}/advisories.txt
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14

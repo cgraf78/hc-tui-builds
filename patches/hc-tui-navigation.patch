@@ -1,0 +1,897 @@
+diff --git a/crates/hc-proto/src/watch/actor/mod.rs b/crates/hc-proto/src/watch/actor/mod.rs
+index b3679fb..a356664 100644
+--- a/crates/hc-proto/src/watch/actor/mod.rs
++++ b/crates/hc-proto/src/watch/actor/mod.rs
+@@ -379,6 +379,7 @@ impl Actor {
+         let mut view = View {
+             version: self.version,
+             generation: self.generation,
++            rpc_epoch: self.rpc_epoch,
+             link: self.link.clone(),
+             rpc: self.rpc_link.clone(),
+             core: self.core.clone(),
+diff --git a/crates/hc-proto/src/watch/mod.rs b/crates/hc-proto/src/watch/mod.rs
+index 51a9e1e..ca9f9ed 100644
+--- a/crates/hc-proto/src/watch/mod.rs
++++ b/crates/hc-proto/src/watch/mod.rs
+@@ -84,6 +84,9 @@ pub struct View {
+     /// new subscription or static list replaces the inventory, so panes
+     /// know to reattach rather than patch.
+     pub generation: u64,
++    /// RPC connection epoch, including reconnects that coalesce away the
++    /// intermediate offline publish.
++    pub rpc_epoch: u64,
+     /// The subscription link's state.
+     pub link: Link,
+     /// The RPC link's state.
+diff --git a/crates/hc-tui/src/app/init.rs b/crates/hc-tui/src/app/init.rs
+index eba466a..9b4d5e8 100644
+--- a/crates/hc-tui/src/app/init.rs
++++ b/crates/hc-tui/src/app/init.rs
+@@ -164,6 +164,7 @@ impl App {
+             focus_request_initialized: false,
+             last_applied_focus_id: None,
+             operations: None,
++            navigation_command: Default::default(),
+             pending_actions: 0,
+             default_workspace: Default::default(),
+             layout_confirmed: None,
+diff --git a/crates/hc-tui/src/app/input_dispatch.rs b/crates/hc-tui/src/app/input_dispatch.rs
+index 14cf438..a8eb908 100644
+--- a/crates/hc-tui/src/app/input_dispatch.rs
++++ b/crates/hc-tui/src/app/input_dispatch.rs
+@@ -7,6 +7,9 @@ impl App {
+     /// to a tracking pane return `false`).
+     pub(super) fn on_input(&mut self, ev: UiEvent, width: u16) -> bool {
+         self.sync_core_drift();
++        if self.navigation_command.hold(&ev) {
++            return true;
++        }
+         // While an image read is in flight, terminal-directed input —
+         // keys, pastes, IME text — queues behind it in order; mouse,
+         // resize and focus keep running. Replayed events from the
+@@ -140,6 +143,7 @@ impl App {
+             self.previous_pane = before.clone();
+             self.persist_focus();
+         }
++        self.cancel_navigation_if_stale();
+         dirty || self.focused != before || self.mode != mode_before
+     }
+ 
+diff --git a/crates/hc-tui/src/app/key_routing.rs b/crates/hc-tui/src/app/key_routing.rs
+index 7697054..ec66bc5 100644
+--- a/crates/hc-tui/src/app/key_routing.rs
++++ b/crates/hc-tui/src/app/key_routing.rs
+@@ -26,7 +26,7 @@ pub(super) struct Context {
+ }
+ 
+ impl App {
+-    fn key_context(&self) -> Context {
++    pub(super) fn key_context(&self) -> Context {
+         Context {
+             mode: self.mode.clone(),
+             prefix: self.prefix.armed(),
+@@ -363,6 +363,10 @@ impl App {
+                 None
+             }
+             Some(crate::input::KeybindMatch::Command(command)) => {
++                if let crate::config::CustomCommandAction::Navigate(direction) = command.action {
++                    self.start_navigation(&command.command, direction, key);
++                    return None;
++                }
+                 self.run_custom_command(&command);
+                 None
+             }
+diff --git a/crates/hc-tui/src/app/mod.rs b/crates/hc-tui/src/app/mod.rs
+index 7de8f0f..2278eea 100644
+--- a/crates/hc-tui/src/app/mod.rs
++++ b/crates/hc-tui/src/app/mod.rs
+@@ -64,6 +64,7 @@ mod mouse;
+ mod mouse_tracking;
+ mod multipane;
+ mod navigation;
++mod navigation_command;
+ mod navigator;
+ mod notices;
+ pub(crate) mod notifications;
+@@ -253,6 +254,7 @@ pub struct App {
+     focus_request_initialized: bool,
+     last_applied_focus_id: Option<String>,
+     operations: Option<crate::operations::Store>,
++    navigation_command: navigation_command::NavigationCommand,
+     pending_actions: usize,
+     default_workspace: default_workspace::DefaultWorkspace,
+     layout_confirmed: Option<(String, Arc<hc_proto::watch::Document>)>,
+diff --git a/crates/hc-tui/src/app/mod_tests/mod.rs b/crates/hc-tui/src/app/mod_tests/mod.rs
+index 68ea7e4..794f33f 100644
+--- a/crates/hc-tui/src/app/mod_tests/mod.rs
++++ b/crates/hc-tui/src/app/mod_tests/mod.rs
+@@ -59,6 +59,7 @@ mod machines_popup;
+ mod mouse_selection;
+ mod mouse_tracking;
+ mod narrow;
++mod navigation_command;
+ mod navigator_waiting;
+ mod observer_policy_tests;
+ mod page_keys;
+diff --git a/crates/hc-tui/src/app/mod_tests/navigation_command.rs b/crates/hc-tui/src/app/mod_tests/navigation_command.rs
+new file mode 100644
+index 0000000..42daf9b
+--- /dev/null
++++ b/crates/hc-tui/src/app/mod_tests/navigation_command.rs
+@@ -0,0 +1,254 @@
++use super::*;
++use crate::app::key_leases::InputLeaseKey;
++use crate::config::{Config, NavigationDirection};
++use hc_proto::watch::{DocKey, Document};
++use hc_vt::{Action, Key, Mods};
++use serde_json::{Value, json};
++
++fn nav_key(ch: char, action: Action) -> input::TerminalKey {
++    term_key(Key::Char(ch), Mods::CTRL, action)
++}
++
++fn navigation_app(addresses: &[(&str, &str)]) -> App {
++    let mut app = app_with_spaces(addresses);
++    m4s2::pending(&mut app);
++    app.area = (100, 30);
++    app.focused = Some(addresses[0].0.into());
++    app.refresh_projection();
++    let key = crate::project::layout_key(
++        None,
++        app.projection.snapshot.focused_tab_id.as_ref().unwrap(),
++    );
++    app.view.documents_mut().insert(
++        DocKey { machine: None, name: "hc-tui".into() },
++        Arc::new(Document {
++            value: json!({
++                "schema": 1, "tabs": {key: {"root": {"type": "split", "vertical": false, "ratio": 0.5,
++                    "first": {"type": "pane", "terminal": addresses[0].0},
++                    "second": {"type": "pane", "terminal": addresses[1].0}}}}
++            }),
++            version: 2,
++            ..Default::default()
++        }),
++    );
++    app.reconcile_published_view();
++    app.sync_target();
++    let config: Config = toml::from_str(
++        r#"
++[[keys.command]]
++key = "ctrl+l"
++type = "navigate"
++direction = "right"
++command = "route right"
++[[keys.command]]
++key = "ctrl+h"
++type = "navigate"
++direction = "left"
++command = "route left"
++"#,
++    )
++    .unwrap();
++    app.live = config.live_keybinds();
++    app
++}
++
++async fn accept(rx: &mut mpsc::Receiver<crate::testcore::FakeCore>) -> crate::testcore::FakeCore {
++    let mut core = tokio::time::timeout(crate::testcore::DEADLINE, rx.recv())
++        .await
++        .unwrap()
++        .unwrap();
++    core.read_hello().await;
++    core.answer_hello(true, &["machine.exec"], &[]).await;
++    core
++}
++
++async fn finish(app: &mut App, core: &mut crate::testcore::FakeCore, req: &Value, code: i32) {
++    core.reply(
++        &req["id"],
++        json!({"code": code, "timed_out": false, "signal": null}),
++    )
++    .await;
++    let result = tokio::time::timeout(crate::testcore::DEADLINE, app.navigation_command.result())
++        .await
++        .unwrap();
++    app.on_navigation_command(result);
++}
++
++#[tokio::test]
++async fn decline_uses_only_the_originating_clients_layout_and_serializes_next_key() {
++    let addresses = &[("t1", "work"), ("t2", "work")];
++    let mut app = navigation_app(addresses);
++    let other = navigation_app(addresses);
++    let mut rx = m4s2::operations(&mut app);
++    app.on_input(UiEvent::Key(nav_key('l', Action::Press)), 100);
++    let mut core = accept(&mut rx).await;
++    let first = core.read_request().await;
++    assert_eq!(first["method"], "machine.exec");
++    assert_eq!(first["params"]["env"]["HC_NAV_TERMINAL_ID"], "t1");
++    assert_eq!(first["params"]["env"]["HC_NAV_TERMINAL_PID"], "1");
++    assert_eq!(first["params"]["env"]["HC_NAV_TERMINAL_CREATED_MS"], "0");
++    assert!(first["params"]["on"].is_null());
++    // This physical input arrives before the remote decision. The next
++    // request must originate at t2 only after the first focus is applied.
++    app.on_input(UiEvent::Key(nav_key('h', Action::Press)), 100);
++    assert_eq!(app.focused.as_deref(), Some("t1"));
++    finish(&mut app, &mut core, &first, 3).await;
++    assert_eq!(app.focused.as_deref(), Some("t2"));
++    assert_eq!(other.focused.as_deref(), Some("t1"));
++    let mut second_core = accept(&mut rx).await;
++    let second = second_core.read_request().await;
++    assert_eq!(second["params"]["env"]["HC_NAV_TERMINAL_ID"], "t2");
++    finish(&mut app, &mut second_core, &second, 3).await;
++    assert_eq!(app.focused.as_deref(), Some("t1"));
++    assert_eq!(app.pending_actions, 0);
++}
++
++#[tokio::test]
++async fn source_change_discards_decline() {
++    let mut app = navigation_app(&[("t1", "work"), ("t2", "work")]);
++    let mut rx = m4s2::operations(&mut app);
++    app.on_input(UiEvent::Key(nav_key('l', Action::Press)), 100);
++    let mut core = accept(&mut rx).await;
++    let request = core.read_request().await;
++    // A watcher-side change can move focus while the command is running.
++    // Even returning to the same terminal retires the original route.
++    for address in ["t2", "t1"] {
++        app.focused = Some(address.into());
++        app.refresh_projection();
++        app.sync_target();
++    }
++    finish(&mut app, &mut core, &request, 3).await;
++    assert_eq!(app.focused.as_deref(), Some("t1"));
++}
++
++#[tokio::test]
++async fn transient_shared_geometry_change_cancels_same_source_decline() {
++    let mut app = navigation_app(&[("t1", "work"), ("t2", "work")]);
++    let mut rx = m4s2::operations(&mut app);
++    app.on_input(UiEvent::Key(nav_key('l', Action::Press)), 100);
++    let mut core = accept(&mut rx).await;
++    let request = core.read_request().await;
++    let key = DocKey {
++        machine: None,
++        name: "hc-tui".into(),
++    };
++    let original = app.view.documents[&key].clone();
++    let mut changed = (*original).clone();
++    let tab = crate::project::layout_key(
++        None,
++        app.projection.snapshot.focused_tab_id.as_ref().unwrap(),
++    );
++    changed.value["tabs"][&tab]["root"]["vertical"] = json!(true);
++    changed.version += 1;
++    app.view
++        .documents_mut()
++        .insert(key.clone(), Arc::new(changed));
++    app.reconcile_published_view();
++    app.view.documents_mut().insert(key, original);
++    app.reconcile_published_view();
++    assert_eq!(app.focused.as_deref(), Some("t1"));
++    finish(&mut app, &mut core, &request, 3).await;
++    assert_eq!(app.focused.as_deref(), Some("t1"));
++}
++
++#[tokio::test]
++async fn coalesced_reconnect_cancels_same_source_decline() {
++    let mut app = navigation_app(&[("t1", "work"), ("t2", "work")]);
++    let mut rx = m4s2::operations(&mut app);
++    app.on_input(UiEvent::Key(nav_key('l', Action::Press)), 100);
++    let mut core = accept(&mut rx).await;
++    let request = core.read_request().await;
++    // The watch channel may coalesce the intermediate offline state.
++    app.view.rpc_epoch += 1;
++    finish(&mut app, &mut core, &request, 3).await;
++    assert_eq!(app.focused.as_deref(), Some("t1"));
++}
++
++#[tokio::test]
++async fn timeout_never_declines_and_replays_next_key_from_original_source() {
++    let mut app = navigation_app(&[("t1", "work"), ("t2", "work")]);
++    let mut rx = m4s2::operations(&mut app);
++    app.on_input(UiEvent::Key(nav_key('l', Action::Press)), 100);
++    let mut core = accept(&mut rx).await;
++    let request = core.read_request().await;
++    app.on_input(UiEvent::Key(nav_key('h', Action::Press)), 100);
++    core.reply(
++        &request["id"],
++        json!({"code": 3, "timed_out": true, "signal": null}),
++    )
++    .await;
++    let result = app.navigation_command.result().await;
++    assert!(result.is_err());
++    app.on_navigation_command(result);
++    assert_eq!(app.focused.as_deref(), Some("t1"));
++    let mut next = accept(&mut rx).await;
++    let request = next.read_request().await;
++    assert_eq!(request["params"]["env"]["HC_NAV_TERMINAL_ID"], "t1");
++    finish(&mut app, &mut next, &request, 0).await;
++}
++
++#[tokio::test]
++async fn helper_forward_keeps_the_original_press_lease_until_release() {
++    let mut app = navigation_app(&[("t1", "work"), ("t2", "work")]);
++    let mut rx = m4s2::operations(&mut app);
++    let key = nav_key('l', Action::Press);
++    app.on_input(UiEvent::Key(key.clone()), 100);
++    let mut core = accept(&mut rx).await;
++    let request = core.read_request().await;
++    finish(&mut app, &mut core, &request, 4).await;
++    let lease = InputLeaseKey::new(0, &key);
++    assert_eq!(
++        app.pane_leases.forwarded_for(&lease).unwrap().target,
++        app.pane.generation()
++    );
++    assert_eq!(app.focused.as_deref(), Some("t1"));
++    app.on_input(UiEvent::Key(nav_key('l', Action::Release)), 100);
++    assert!(!app.pane_leases.contains(&lease));
++}
++
++#[tokio::test]
++async fn press_and_release_arriving_before_forward_decision_are_drained_in_order() {
++    let mut app = navigation_app(&[("t1", "work"), ("t2", "work")]);
++    let mut rx = m4s2::operations(&mut app);
++    let key = nav_key('l', Action::Press);
++    app.on_input(UiEvent::Key(key.clone()), 100);
++    let mut core = accept(&mut rx).await;
++    let request = core.read_request().await;
++    app.on_input(UiEvent::Key(nav_key('l', Action::Release)), 100);
++    finish(&mut app, &mut core, &request, 4).await;
++    assert!(!app.pane_leases.contains(&InputLeaseKey::new(0, &key)));
++}
++
++#[tokio::test]
++async fn remote_terminal_routes_command_to_its_exact_machine() {
++    let mut app = endpoint_nav::two_machine_app();
++    m4s2::pending(&mut app);
++    app.focused = Some("host-a/t3".into());
++    // This fixture predates terminal PID requirements.
++    let mut terms = app
++        .view
++        .inventory
++        .terminals()
++        .values()
++        .cloned()
++        .collect::<Vec<_>>();
++    for terminal in &mut terms {
++        terminal.pid = Some(42);
++    }
++    app.view.inventory_mut().replace(2, terms);
++    app.reconcile_published_view();
++    app.sync_target();
++    let mut rx = m4s2::operations(&mut app);
++    app.start_navigation(
++        "route left",
++        NavigationDirection::Left,
++        &nav_key('h', Action::Press),
++    );
++    let mut core = accept(&mut rx).await;
++    let request = core.read_request().await;
++    assert_eq!(request["params"]["on"], "host-a");
++    assert_eq!(request["params"]["env"]["HC_NAV_TERMINAL_ID"], "t3");
++    assert_eq!(request["params"]["env"]["HC_NAV_TERMINAL_PID"], "42");
++    finish(&mut app, &mut core, &request, 0).await;
++    assert_eq!(app.focused.as_deref(), Some("host-a/t3"));
++}
+diff --git a/crates/hc-tui/src/app/navigation_command.rs b/crates/hc-tui/src/app/navigation_command.rs
+new file mode 100644
+index 0000000..2cdd78e
+--- /dev/null
++++ b/crates/hc-tui/src/app/navigation_command.rs
+@@ -0,0 +1,349 @@
++//! Optional in-pane navigation arbitration. Each request belongs to this
++//! client's exact input route; the command can handle, decline or forward
++//! the original key without writing a shared focus request.
++use super::input::{TerminalKey, UiEvent};
++use super::key_leases::InputLeaseKey;
++use super::{App, key_routing::Context};
++use crate::config::NavigationDirection;
++use crate::input::KeybindAction;
++use hc_proto::watch::{Link, OpenRpc};
++use serde_json::{Value, json};
++use std::collections::VecDeque;
++use std::time::Duration;
++use tokio::task::JoinHandle;
++
++// Bound both the remote process and the whole client round trip. An
++// ambiguous outcome must never turn into an extra pane move or keypress.
++const COMMAND_BUDGET: Duration = Duration::from_secs(3);
++const ROUND_TRIP: Duration = Duration::from_secs(4);
++const MAX_HELD: usize = 128;
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(super) enum Decision {
++    Handled,
++    Declined,
++    Forward,
++}
++
++fn decision(value: &Value) -> Result<Decision, String> {
++    if value["timed_out"].as_bool() != Some(false) || !value["signal"].is_null() {
++        return Err("Navigation command did not finish normally".into());
++    }
++    match value["code"].as_i64() {
++        Some(0) => Ok(Decision::Handled),
++        Some(3) => Ok(Decision::Declined),
++        Some(4) => Ok(Decision::Forward),
++        Some(code) => Err(format!("Navigation command exited with code {code}")),
++        None => Err("Navigation command returned no exit code".into()),
++    }
++}
++
++struct Pending {
++    task: JoinHandle<Result<Decision, String>>,
++    core: String,
++    address: String,
++    pid: u32,
++    created_ms: u64,
++    generation: u64,
++    view_generation: u64,
++    rpc_epoch: u64,
++    layout: Geometry,
++    context: Context,
++    key: TerminalKey,
++    direction: NavigationDirection,
++    cancelled: bool,
++}
++
++/// The exact directional geometry the gesture was initiated against.
++/// Ordinary status changes and another viewer's bootstrap focus update
++/// do not invalidate it.
++#[derive(PartialEq)]
++struct Geometry {
++    tab: Option<String>,
++    workspace: Option<String>,
++    root: Option<crate::structure::Tree>,
++    zoomed: Option<String>,
++    area: (u16, u16),
++    sidebar_width: u16,
++    sidebar_collapsed: bool,
++}
++
++impl Drop for Pending {
++    fn drop(&mut self) {
++        self.task.abort();
++    }
++}
++
++#[derive(Default)]
++pub(super) struct NavigationCommand {
++    pub(super) open: Option<OpenRpc>,
++    pending: Option<Pending>,
++    held: VecDeque<UiEvent>,
++    overflow: bool,
++}
++
++impl NavigationCommand {
++    /// Hold later input in order so a second navigation asks from the pane
++    /// the first selected, and text never overtakes the original key.
++    pub(super) fn hold(&mut self, event: &UiEvent) -> bool {
++        let Some(pending) = self.pending.as_mut() else {
++            return false;
++        };
++        match event {
++            UiEvent::Focus(false) => {
++                pending.cancelled = true;
++                false
++            }
++            UiEvent::Focus(true) | UiEvent::Resize { .. } => false,
++            _ => {
++                if self.held.len() < MAX_HELD {
++                    self.held.push_back(event.clone());
++                } else {
++                    self.overflow = true;
++                }
++                true
++            }
++        }
++    }
++
++    pub(super) async fn result(&mut self) -> Result<Decision, String> {
++        match self.pending.as_mut() {
++            Some(pending) => (&mut pending.task)
++                .await
++                .map_err(|_| "Navigation command worker stopped".to_owned())?,
++            None => std::future::pending().await,
++        }
++    }
++}
++
++fn action(direction: NavigationDirection) -> KeybindAction {
++    match direction {
++        NavigationDirection::Left => KeybindAction::FocusPaneLeft,
++        NavigationDirection::Down => KeybindAction::FocusPaneDown,
++        NavigationDirection::Up => KeybindAction::FocusPaneUp,
++        NavigationDirection::Right => KeybindAction::FocusPaneRight,
++    }
++}
++
++impl App {
++    fn navigation_geometry(&self) -> Geometry {
++        let tab = self.projection.snapshot.focused_tab_id.clone();
++        let layout = tab.as_ref().and_then(|id| self.projection.layouts.get(id));
++        Geometry {
++            tab,
++            workspace: self.projection.snapshot.focused_workspace_id.clone(),
++            root: layout.and_then(|layout| layout.root.clone()),
++            zoomed: layout.and_then(|layout| layout.zoomed.clone()),
++            area: self.area,
++            sidebar_width: self.sidebar_width,
++            sidebar_collapsed: self.shell_state.sidebar_collapsed,
++        }
++    }
++
++    pub(super) fn start_navigation(
++        &mut self,
++        command: &str,
++        direction: NavigationDirection,
++        key: &TerminalKey,
++    ) {
++        // A single physical input event can contain multiple repeats. Queue
++        // each resulting gesture exactly once behind the first consultation.
++        let mut repeated = key.clone();
++        repeated.repeat_count = 1;
++        if self.navigation_command.hold(&UiEvent::Key(repeated)) {
++            return;
++        }
++        let source = (|| {
++            if self.sync_core_drift()
++                || self.operations.is_none()
++                || !matches!(self.view.link, Link::Online)
++                || !matches!(self.view.rpc, Link::Online)
++            {
++                return None;
++            }
++            let core = self.view.core.as_ref()?.id.clone();
++            let address = self.focused.clone()?;
++            if self.pane.target() != Some(address.as_str()) {
++                return None;
++            }
++            let terminal = self.view.inventory.get(&address)?;
++            if terminal.state != "live" {
++                return None;
++            }
++            let pid = terminal.pid?;
++            let created_ms = terminal.created_ms;
++            let open = self.navigation_command.open.clone()?;
++            Some((core, address, pid, created_ms, open))
++        })();
++        let Some((core, address, pid, created_ms, open)) = source else {
++            self.show_notice("Navigation unavailable", "No live focused terminal");
++            return;
++        };
++        let (machine, terminal) = match address.split_once('/') {
++            Some((machine, terminal)) => (Some(machine), terminal),
++            None => (None, address.as_str()),
++        };
++        let mut env = self.focused_command_env();
++        env.insert("HC_NAV_TERMINAL_ID".into(), terminal.to_owned());
++        env.insert("HC_NAV_TERMINAL_PID".into(), pid.to_string());
++        env.insert("HC_NAV_TERMINAL_CREATED_MS".into(), created_ms.to_string());
++        let params = json!({
++            "line": command,
++            "on": machine,
++            "env": env,
++            "timeout": COMMAND_BUDGET.as_secs_f64(),
++        });
++        let expected_core = core.clone();
++        let task = tokio::spawn(async move {
++            tokio::time::timeout(ROUND_TRIP, async {
++                let client = open().await.map_err(|e| e.to_string())?;
++                if client.core().id != expected_core {
++                    return Err("Connected core changed".into());
++                }
++                let value = client
++                    .call("machine.exec", Some(params))
++                    .await
++                    .map_err(|e| e.to_string())?;
++                decision(&value)
++            })
++            .await
++            .map_err(|_| "Navigation command timed out".to_owned())?
++        });
++        self.navigation_command.pending = Some(Pending {
++            task,
++            core,
++            address,
++            pid,
++            created_ms,
++            generation: self.pane.generation(),
++            view_generation: self.view.generation,
++            rpc_epoch: self.view.rpc_epoch,
++            layout: self.navigation_geometry(),
++            context: self.key_context(),
++            key: key.clone(),
++            direction,
++            cancelled: false,
++        });
++    }
++
++    fn navigation_source_is_current(&self, pending: &Pending) -> bool {
++        !pending.cancelled
++            && self.core_drift.is_none()
++            && matches!(self.view.link, Link::Online)
++            && matches!(self.view.rpc, Link::Online)
++            && self
++                .view
++                .core
++                .as_ref()
++                .is_some_and(|c| c.id == pending.core)
++            && self.focused.as_deref() == Some(pending.address.as_str())
++            && self.pane.target() == Some(pending.address.as_str())
++            && self.pane.generation() == pending.generation
++            && self.view.generation == pending.view_generation
++            && self.view.rpc_epoch == pending.rpc_epoch
++            && self.navigation_geometry() == pending.layout
++            && self.key_context() == pending.context
++            && self.popup.is_none()
++            && self.peek.is_none()
++            && self.update_modal.is_none()
++            && self
++                .view
++                .inventory
++                .get(&pending.address)
++                .is_some_and(|terminal| {
++                    terminal.state == "live"
++                        && terminal.pid == Some(pending.pid)
++                        && terminal.created_ms == pending.created_ms
++                })
++    }
++
++    /// Observe every published focus/layout change, including a transient
++    /// change that later restores the original geometry before the helper
++    /// answers. Subscription/RPC epochs cover coalesced reconnects.
++    pub(super) fn cancel_navigation_if_stale(&mut self) {
++        if self
++            .navigation_command
++            .pending
++            .as_ref()
++            .is_some_and(|pending| !self.navigation_source_is_current(pending))
++            && let Some(pending) = self.navigation_command.pending.as_mut()
++        {
++            pending.cancelled = true;
++        }
++    }
++
++    pub(super) fn on_navigation_command(&mut self, result: Result<Decision, String>) {
++        let Some(pending) = self.navigation_command.pending.take() else {
++            return;
++        };
++        let held = std::mem::take(&mut self.navigation_command.held);
++        let overflow = std::mem::take(&mut self.navigation_command.overflow);
++        if !self.navigation_source_is_current(&pending) {
++            self.release_pane_leases();
++            self.show_notice("Navigation cancelled", "The original input route changed");
++            return;
++        }
++        match result {
++            Ok(Decision::Handled) => {}
++            Ok(Decision::Declined) => {
++                let before = self.focused.clone();
++                self.on_action(action(pending.direction), self.area.0);
++                if self.focused != before {
++                    self.previous_pane = before;
++                    self.sizing.authorize_local_focus();
++                }
++            }
++            Ok(Decision::Forward) => {
++                // The normal key encoder and lease table own the actual
++                // press/release pair, including Kitty keyboard modes. Later
++                // events were held before they could consume the release.
++                self.reset_displayed_scroll();
++                if self.pane.key(&pending.key) {
++                    self.pane_leases.insert_forwarded(
++                        InputLeaseKey::new(0, &pending.key),
++                        pending.generation,
++                        pending.key.clone(),
++                    );
++                }
++            }
++            Err(error) => self.show_notice("Navigation unavailable", &error),
++        }
++        if overflow {
++            // A dropped record might be a physical release. Retire the
++            // outstanding leases and discard the incomplete held sequence.
++            self.release_pane_leases();
++            self.show_notice("Navigation busy", "Some queued input was dropped");
++            return;
++        }
++        for event in held {
++            self.on_input(event, self.area.0);
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn interprets_only_explicit_normal_exit_codes() {
++        for (code, expected) in [
++            (0, Decision::Handled),
++            (3, Decision::Declined),
++            (4, Decision::Forward),
++        ] {
++            assert_eq!(
++                decision(&json!({"code": code, "timed_out": false, "signal": null})),
++                Ok(expected)
++            );
++        }
++        for result in [
++            json!({"code": 3, "timed_out": true, "signal": null}),
++            json!({"code": 4, "timed_out": false, "signal": 9}),
++            json!({"code": 1, "timed_out": false, "signal": null}),
++            json!({"code": 3}),
++        ] {
++            assert!(decision(&result).is_err());
++        }
++    }
++}
+diff --git a/crates/hc-tui/src/app/popup.rs b/crates/hc-tui/src/app/popup.rs
+index f2cf847..220befa 100644
+--- a/crates/hc-tui/src/app/popup.rs
++++ b/crates/hc-tui/src/app/popup.rs
+@@ -176,6 +176,10 @@ impl App {
+                 Err(error) => self.show_notice("Command unavailable", &error),
+             },
+             CustomCommandAction::Popup => self.spawn_popup(command),
++            CustomCommandAction::Navigate(_) => self.show_notice(
++                "Navigation unavailable",
++                "Navigation commands require a direct keypress.",
++            ),
+             CustomCommandAction::PluginAction => self.show_notice(
+                 "Unavailable",
+                 "Plugin commands need the herdr plugin runtime; hc has none",
+diff --git a/crates/hc-tui/src/app/runtime.rs b/crates/hc-tui/src/app/runtime.rs
+index e081372..4f25001 100644
+--- a/crates/hc-tui/src/app/runtime.rs
++++ b/crates/hc-tui/src/app/runtime.rs
+@@ -250,6 +250,11 @@ impl App {
+                     self.on_operation(result);
+                     kind = WakeKind::View;
+                 },
++                result = self.navigation_command.result() => {
++                    self.on_navigation_command(result);
++                    dirty = true;
++                    kind = WakeKind::Input;
++                },
+                 report = Self::core_start_report(&mut self.core_start) => {
+                     self.on_core_start(report);
+                     kind = WakeKind::View;
+diff --git a/crates/hc-tui/src/app/shared.rs b/crates/hc-tui/src/app/shared.rs
+index 1348709..ef9f67d 100644
+--- a/crates/hc-tui/src/app/shared.rs
++++ b/crates/hc-tui/src/app/shared.rs
+@@ -20,6 +20,7 @@ impl App {
+         self.start_waiting_worker(open.clone());
+         self.branch.start(open.clone());
+         self.start_file_preview_worker(open.clone());
++        self.navigation_command.open = Some(open.clone());
+         self.operations = Some(Store::new(open));
+     }
+ 
+diff --git a/crates/hc-tui/src/app/view_sync.rs b/crates/hc-tui/src/app/view_sync.rs
+index c0513de..5015f18 100644
+--- a/crates/hc-tui/src/app/view_sync.rs
++++ b/crates/hc-tui/src/app/view_sync.rs
+@@ -64,6 +64,7 @@ impl App {
+         // `reconcile_popups` sees the publish.
+         self.close_stale_worker_popup();
+         self.sync_float_focus();
++        self.cancel_navigation_if_stale();
+     }
+ 
+     /// A watcher publish: refresh the projection + pane target policy.
+diff --git a/crates/hc-tui/src/config/command_keybind.rs b/crates/hc-tui/src/config/command_keybind.rs
+index c4e3eb4..ce47944 100644
+--- a/crates/hc-tui/src/config/command_keybind.rs
++++ b/crates/hc-tui/src/config/command_keybind.rs
+@@ -26,6 +26,9 @@ pub struct CommandKeybindConfig {
+     /// the connected core. Under `--remote`, that is the SSH/core host, not
+     /// the computer running the hc-tui client.
+     pub machine: Option<String>,
++    /// Native focus direction used by a `navigate` command which declines
++    /// the key. Navigation commands run only on the focused pane's machine.
++    pub direction: Option<NavigationDirection>,
+ }
+ 
+ impl CommandKeybindConfig {}
+@@ -41,6 +44,7 @@ impl Default for CommandKeybindConfig {
+             height: None,
+             persistent: None,
+             machine: None,
++            direction: None,
+         }
+     }
+ }
+@@ -53,4 +57,14 @@ pub enum CommandKeybindType {
+     Pane,
+     Popup,
+     PluginAction,
++    Navigate,
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
++#[serde(rename_all = "snake_case")]
++pub enum NavigationDirection {
++    Left,
++    Down,
++    Up,
++    Right,
+ }
+diff --git a/crates/hc-tui/src/config/keybinds.rs b/crates/hc-tui/src/config/keybinds.rs
+index 1a2d062..b2c243b 100644
+--- a/crates/hc-tui/src/config/keybinds.rs
++++ b/crates/hc-tui/src/config/keybinds.rs
+@@ -354,6 +354,7 @@ pub enum CustomCommandAction {
+     Pane,
+     Popup,
+     PluginAction,
++    Navigate(super::NavigationDirection),
+ }
+ 
+ #[path = "keybind_parsing.rs"]
+diff --git a/crates/hc-tui/src/config/registry.rs b/crates/hc-tui/src/config/registry.rs
+index 50bceeb..7545a85 100644
+--- a/crates/hc-tui/src/config/registry.rs
++++ b/crates/hc-tui/src/config/registry.rs
+@@ -405,6 +405,25 @@ fn append_custom_command_bindings(
+             CommandKeybindType::Pane => CustomCommandAction::Pane,
+             CommandKeybindType::Popup => CustomCommandAction::Popup,
+             CommandKeybindType::PluginAction => CustomCommandAction::PluginAction,
++            CommandKeybindType::Navigate => {
++                let Some(direction) = command.direction else {
++                    diagnostics.push(format!(
++                        "missing direction on keys.command[{index}]; disabling navigation command"
++                    ));
++                    continue;
++                };
++                if bindings
++                    .bindings
++                    .iter()
++                    .any(|binding| binding.trigger.is_prefix())
++                {
++                    diagnostics.push(format!(
++                        "navigation command requires a direct chord: keys.command[{index}]; disabling navigation command"
++                    ));
++                    continue;
++                }
++                CustomCommandAction::Navigate(direction)
++            }
+         };
+         let mut width = None;
+         let mut height = None;
+diff --git a/docs/keys.md b/docs/keys.md
+index ae3d2e5..7f50b05 100644
+--- a/docs/keys.md
++++ b/docs/keys.md
+@@ -353,6 +353,27 @@ terminal was focused. `machine = "local"` on a `pane`, `plugin_action` or persis
+ a diagnostic, as is any value other than `"focused"` or `"local"`. Explicit `machine = "focused"` is the default
+ and is accepted silently.
+ 
++### Conditional pane navigation
++
++An opt-in `type = "navigate"` command lets the focused program arbitrate a direct navigation shortcut before the
++client moves focus. For example:
++
++```toml
++[[keys.command]]
++key = "ctrl+h"
++type = "navigate"
++direction = "left"
++command = "termnav hc-client left"
++```
++
++The helper must be installed on the focused terminal's machine. Its exit code decides the action: `0` handled in the
++program, `3` declined (move this client's focus in the configured direction), `4` forward the original key to the
++program. Other exits, timeouts and stale input routes cancel the navigation. Directions are `left`, `down`, `up`,
++and `right`. The helper runs through `machine.exec` on the focused terminal's machine, with the `HC_FOCUSED_*`
++variables and `HC_NAV_TERMINAL_ID` (machine-local terminal ID), `HC_NAV_TERMINAL_PID` (root program PID) and
++`HC_NAV_TERMINAL_CREATED_MS` (creation timestamp). Pending input is held briefly so subsequent keystrokes are
++processed in order. Navigation only affects the originating client.
++
+ ### Floating terminal
+ 
+ A `[[keys.command]]` entry binds a key to a command. With `type = "popup"`, the command runs in a floating terminal over
