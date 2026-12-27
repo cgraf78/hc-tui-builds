@@ -161,7 +161,7 @@ def decide(plan: dict, upstream_latest: dict | None, downstream: list[dict]) -> 
         # upstream has since shipped a newer stable or yanked its stable
         # releases, so the pin never strands without its release. The
         # workflow verifies auto-release provenance before publishing; a
-        # manual pin bump stays behind the human publish gate.
+        # manual pin bump follows the publish procedure in README.md.
         return {
             "action": "resume",
             "reason": f"{plan['release']} is locked but not published",
