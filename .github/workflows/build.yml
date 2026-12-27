@@ -1,0 +1,126 @@
+name: Build pinned hc-tui
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Commit to build (defaults to the caller commit)
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      rust: ${{ steps.plan.outputs.rust }}
+      zig: ${{ steps.plan.outputs.zig }}
+      build_label: ${{ steps.plan.outputs.build_label }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - run: python3 -m unittest discover -s tests -v
+      - name: Resolve reviewed build plan
+        id: plan
+        run: |
+          set -euo pipefail
+          plan=$(python3 scripts/build.py plan)
+          jq -r '"matrix=\(.matrix | tojson)", "rust=\(.rust)", "zig=\(.zig)",
+                 "build_label=\(.build_label)"' <<< "$plan" >> "$GITHUB_OUTPUT"
+
+  package:
+    name: Package ${{ matrix.platform }}
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    env:
+      PLATFORM: ${{ matrix.platform }}
+      TARGET: ${{ matrix.target }}
+      ZIG_TARGET: ${{ matrix.zig_target }}
+      HC_TUI_BUILD_LABEL: ${{ needs.plan.outputs.build_label }}
+      ZIG_VERSION: ${{ needs.plan.outputs.zig }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - name: Replay exact reviewed source
+        run: python3 scripts/build.py prepare .source
+      - uses: cgraf78/actions/.github/actions/rust-toolchain@a7a8250a3d67e5e74cab10e2eb738d3e0cad0fe6
+        with:
+          toolchain: ${{ needs.plan.outputs.rust }}
+          components: rustfmt, clippy
+          targets: ${{ matrix.target }}
+      - uses: cgraf78/actions/.github/actions/musl-build-prereqs@a7a8250a3d67e5e74cab10e2eb738d3e0cad0fe6
+        if: runner.os == 'Linux'
+      - name: Install the pinned Zig compiler
+        run: |
+          set -euo pipefail
+          # The reviewed upstream installer verifies each host archive's digest.
+          .source/tools/install-zig.sh "$RUNNER_TEMP/hc-tui-zig"
+          test "$("$RUNNER_TEMP/hc-tui-zig/zig" version)" = "$ZIG_VERSION"
+          echo "$RUNNER_TEMP/hc-tui-zig" >> "$GITHUB_PATH"
+      - name: Fetch locked Ghostty packages
+        working-directory: .source
+        run: tools/fetch-zig-deps.sh zig
+      - name: Test the patched client
+        working-directory: .source
+        env:
+          GIT_CONFIG_NOSYSTEM: '1'
+          GIT_CONFIG_GLOBAL: /dev/null
+        run: |
+          set -euo pipefail
+          cargo fmt --check
+          # A Cargo filter with zero matches can pass. Require the focused
+          # conditional-navigation regressions carried by this recipe.
+          test -f crates/hc-tui/src/app/mod_tests/navigation_command.rs
+          grep -F 'fn decline_uses_only_the_originating_clients_layout_and_serializes_next_key(' crates/hc-tui/src/app/mod_tests/navigation_command.rs
+          cargo clippy --locked --release --target "$TARGET" --all-targets -- -D warnings
+          cargo test --locked --release --target "$TARGET" --workspace
+      - name: Build and verify native archive
+        run: |
+          set -euo pipefail
+          cargo build --manifest-path .source/Cargo.toml --locked --release --target "$TARGET" -p hc-tui
+          binary=".source/target/$TARGET/release/hc-tui"
+          description=$(file "$binary")
+          printf '%s\n' "$description"
+          if [[ "$TARGET" == *-musl ]]; then
+            grep -q static <<< "$description"
+          fi
+          python3 scripts/build.py package .source dist "$PLATFORM"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: hc-tui-package-${{ matrix.platform }}
+          path: dist/
+          if-no-files-found: error
+
+  verify:
+    name: Verified hc-tui package set
+    needs: package
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: hc-tui-package-*
+          merge-multiple: true
+          path: dist
+      - run: python3 scripts/build.py manifest dist
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: verified-package-set
+          path: |
+            dist/snapshot.lock
+            dist/SHA256SUMS
+          if-no-files-found: error

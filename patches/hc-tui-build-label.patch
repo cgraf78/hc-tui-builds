@@ -1,0 +1,35 @@
+diff --git a/crates/hc-tui/src/cli.rs b/crates/hc-tui/src/cli.rs
+--- a/crates/hc-tui/src/cli.rs
++++ b/crates/hc-tui/src/cli.rs
+@@ -80,7 +80,12 @@ pub const SKILL: &str = include_str!("../../../skills/hc-tui/SKILL.md");
+ 
+ /// Version line for `--version`.
+ pub fn version_text() -> String {
+-    format!("hc-tui {}", env!("CARGO_PKG_VERSION"))
++    let version = env!("CARGO_PKG_VERSION");
++    // Keep protocol and update version comparisons on the upstream version.
++    if let Some(label) = option_env!("HC_TUI_BUILD_LABEL") {
++        return format!("hc-tui {version}+{label}");
++    }
++    format!("hc-tui {version}")
+ }
+ 
+ /// The documented installer one-liner — the same URL `docs/install.md`
+diff --git a/crates/hc-tui/tests/cli.rs b/crates/hc-tui/tests/cli.rs
+--- a/crates/hc-tui/tests/cli.rs
++++ b/crates/hc-tui/tests/cli.rs
+@@ -113,8 +113,10 @@ fn version_prints_name_and_package_version() {
+     let scratch = ScratchEnv::new();
+     let output = run_hc_tui(&scratch, &["--version"]);
+     assert!(output.status.success());
++    let mut expected = format!("hc-tui {}", env!("CARGO_PKG_VERSION"));
++    if let Some(label) = option_env!("HC_TUI_BUILD_LABEL") {
++        expected.push('+');
++        expected.push_str(label);
++    }
+-    assert_eq!(
+-        stdout(&output).trim(),
+-        format!("hc-tui {}", env!("CARGO_PKG_VERSION")),
+-    );
++    assert_eq!(stdout(&output).trim(), expected);
+ }
