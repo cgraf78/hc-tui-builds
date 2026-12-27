@@ -49,6 +49,56 @@ class HcTuiTests(unittest.TestCase):
         with self.assertRaises(build.BuildError):
             self.load(self.plan)
 
+    def test_remote_tag_absence_is_successful_empty_lookup(self):
+        source = self.source_fixture()
+        self.assertIsNone(build.remote_tag(source, source.as_uri(), "refs/tags/v0.0.0-missing.1"))
+
+    def test_remote_tag_lightweight_ref(self):
+        source = self.source_fixture()
+        ref = f"refs/tags/{self.plan['upstream']['tag']}"
+        self.assertEqual(
+            build.remote_tag(source, source.as_uri(), ref),
+            self.plan["upstream"]["commit"],
+        )
+
+    def test_remote_tag_peels_annotated_tag(self):
+        source = self.source_fixture()
+        self.git(source, "tag", "-a", "v0.0.0-fixture.1", "-m", "annotated")
+        self.assertEqual(
+            build.remote_tag(source, source.as_uri(), "refs/tags/v0.0.0-fixture.1"),
+            self.plan["upstream"]["commit"],
+        )
+
+    def test_remote_tag_lookup_failure_is_not_absence(self):
+        source = self.source_fixture()
+        with self.assertRaises(build.GitFailure):
+            build.remote_tag(source, (self.root / "missing-remote").as_uri(), "refs/tags/v0.0.0")
+
+    def test_remote_tag_malformed_oid_is_rejected(self):
+        ref = "refs/tags/v0.0.0"
+        with patch.object(build, "git", return_value=f"short\t{ref}\n".encode()):
+            with self.assertRaisesRegex(build.BuildError, "malformed remote tag"):
+                build.remote_tag(self.root, "origin", ref)
+
+    def test_remote_tag_duplicate_ref_is_rejected(self):
+        ref = "refs/tags/v0.0.0"
+        rows = f"{'a' * 40}\t{ref}\n" * 2
+        with patch.object(build, "git", return_value=rows.encode()):
+            with self.assertRaisesRegex(build.BuildError, "malformed remote tag"):
+                build.remote_tag(self.root, "origin", ref)
+
+    def test_remote_tag_peeled_without_direct_ref_is_rejected(self):
+        ref = "refs/tags/v0.0.0"
+        with patch.object(build, "git", return_value=f"{'a' * 40}\t{ref}^{{}}\n".encode()):
+            with self.assertRaisesRegex(build.BuildError, "lacks its direct ref"):
+                build.remote_tag(self.root, "origin", ref)
+
+    def test_remote_tag_unrelated_ref_is_rejected(self):
+        ref = "refs/tags/v0.0.0"
+        with patch.object(build, "git", return_value=f"{'a' * 40}\trefs/tags/v0.0.1\n".encode()):
+            with self.assertRaisesRegex(build.BuildError, "malformed remote tag"):
+                build.remote_tag(self.root, "origin", ref)
+
     def git(self, repo, *args):
         return subprocess.check_output(
             ["git", "-C", str(repo), "-c", "core.hooksPath=/dev/null", *args],

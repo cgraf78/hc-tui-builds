@@ -137,15 +137,7 @@ jobs:
             echo "upstream_ghostty=$upstream_ghostty"
           } >> "$GITHUB_OUTPUT"
           release_tag=$(jq -er .release_tag <<< "$decision")
-          tag_sha=''
-          if ! tag_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs%2Ftags%2F$release_tag" \
-              --jq .sha 2> "$RUNNER_TEMP/tag.err"); then
-            if ! grep -q 'HTTP 404' "$RUNNER_TEMP/tag.err"; then
-              cat "$RUNNER_TEMP/tag.err" >&2
-              exit 1
-            fi
-            tag_sha=''
-          fi
+          tag_sha=$(python3 scripts/build.py resolve-tag "$release_tag")
           if [[ $action == new && -n $tag_sha ]]; then
             # A pre-existing tag for the derived release is manual or
             # stale state. Fail before building or moving the pin,
@@ -406,10 +398,8 @@ jobs:
           main_sha=$(git rev-parse refs/remotes/origin/main)
           # Verify the tag state before moving main: a conflicting tag
           # must fail with the pin untouched.
-          tag_sha=''
-          tag_ref=$(git ls-remote origin "refs/tags/$RELEASE_TAG")
-          if [[ -n $tag_ref ]]; then
-            tag_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs%2Ftags%2F$RELEASE_TAG" --jq .sha)
+          tag_sha=$(python3 scripts/build.py resolve-tag "$RELEASE_TAG")
+          if [[ -n $tag_sha ]]; then
             test "$tag_sha" = "$BUILD_REF"
           fi
           promote_main=false
