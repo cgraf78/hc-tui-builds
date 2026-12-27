@@ -33,10 +33,21 @@ Use Python 3.11 or newer and Git. Install the Rust and Zig versions named
 in the lock and the native build target. The reviewed source includes
 a verified Zig installer and a Ghostty package-prefetch script under
 `.source/tools/`. Build with Cargo's `--locked` flag and set
-`HC_TUI_BUILD_LABEL` to the plan's `build_label`. Tests runs formatting,
-Clippy, and normal workspace tests on the four native targets, x86-64
-and arm64 on Linux musl and macOS. It packages and smoke-tests each
-native executable and verifies a common patched source tree.
+`HC_TUI_BUILD_LABEL` to the plan's `build_label`. All four native targets,
+x86-64 and arm64 on Linux musl and macOS, run the release-mode conditional
+navigation regressions and CLI integration suite. They must discover all
+reviewed navigation tests and the CLI version regression. Linux x86-64
+also runs full workspace tests and all-target Clippy. The original locked
+patch was verified with the full suite and Clippy on all four platforms.
+This keeps the native coverage of the carried changes on every release,
+while avoiding duplicated unrelated suite builds on slower runners.
+Each platform packages and smoke-tests its native executable and the
+verified package set requires a common patched source tree.
+
+The native build jobs cache only the content-addressed Ghostty Zig
+packages, keyed by the locked Ghostty gitlink, Zig version, and the
+reviewed dependency-fetch scripts. The packages are cached before Cargo
+builds to survive unrelated build failures and reduce mirror retries.
 
 The scheduled **Upstream health** workflow verifies the pinned recipe,
 reports upstream releases, and independently replays the same patches
@@ -47,6 +58,32 @@ enabled to make a development conflict fail. This workflow never changes
 patches, locks, or releases.
 
 ## Publish and choose a build
+
+The daily **Auto-release** workflow follows the existing build-recipe
+policy. It checks the latest official upstream stable release and, when no
+published downstream release covers it, resolves its exact tagged source
+and Ghostty gitlink, commits a candidate lock on its own branch, and runs
+the full native build matrix. Only after the candidate passes does it
+atomically fast-forward `main` to the reviewed lock, create the protected tag, and
+publish the verified immutable release. Preview and development builds
+never trigger publication. A moved or unavailable upstream tag is a
+failure, since source replay verifies the exact stable tag.
+
+A patch conflict or build failure leaves the main pin and releases
+untouched. An interruption after promotion resumes from the bot lock
+commit or an existing auto-release tag on main; manual revisions stay
+behind the explicit publish procedure below. The release workflow
+re-verifies an existing immutable release's archives, extracted
+executable digests, and source tree before accepting it as completed.
+These updates do not change consumer installation pins.
+
+To exercise the candidate path without publishing, dispatch **Auto-release**
+with `dry_run`. It builds a candidate, when one is available, and removes
+its temporary branch. When no new stable release is available, provide
+`candidate_commit` and optionally `candidate_version` to select an exact
+existing upstream stable tag for a dry-run build. Use the Upstream health
+workflow to replay onto arbitrary development commits. The dry-run path
+never fast-forwards main, pushes tags, or publishes releases.
 
 Keep immutable releases enabled and `v*` tags protected from update
 or deletion. After **Tests / Required** is green on the intended `main`
