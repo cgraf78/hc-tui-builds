@@ -25,7 +25,7 @@ index 51a9e1e..ca9f9ed 100644
      pub link: Link,
      /// The RPC link's state.
 diff --git a/crates/hc-tui/src/app/init.rs b/crates/hc-tui/src/app/init.rs
-index eba466a..9b4d5e8 100644
+index b92830e..84772cf 100644
 --- a/crates/hc-tui/src/app/init.rs
 +++ b/crates/hc-tui/src/app/init.rs
 @@ -164,6 +164,7 @@ impl App {
@@ -59,7 +59,7 @@ index 14cf438..a8eb908 100644
      }
  
 diff --git a/crates/hc-tui/src/app/key_routing.rs b/crates/hc-tui/src/app/key_routing.rs
-index 7697054..ec66bc5 100644
+index 849da60..ceafa40 100644
 --- a/crates/hc-tui/src/app/key_routing.rs
 +++ b/crates/hc-tui/src/app/key_routing.rs
 @@ -26,7 +26,7 @@ pub(super) struct Context {
@@ -71,7 +71,7 @@ index 7697054..ec66bc5 100644
          Context {
              mode: self.mode.clone(),
              prefix: self.prefix.armed(),
-@@ -363,6 +363,10 @@ impl App {
+@@ -366,6 +366,10 @@ impl App {
                  None
              }
              Some(crate::input::KeybindMatch::Command(command)) => {
@@ -83,7 +83,7 @@ index 7697054..ec66bc5 100644
                  None
              }
 diff --git a/crates/hc-tui/src/app/mod.rs b/crates/hc-tui/src/app/mod.rs
-index 7de8f0f..2278eea 100644
+index d46ed41..e362f36 100644
 --- a/crates/hc-tui/src/app/mod.rs
 +++ b/crates/hc-tui/src/app/mod.rs
 @@ -64,6 +64,7 @@ mod mouse;
@@ -103,10 +103,10 @@ index 7de8f0f..2278eea 100644
      default_workspace: default_workspace::DefaultWorkspace,
      layout_confirmed: Option<(String, Arc<hc_proto::watch::Document>)>,
 diff --git a/crates/hc-tui/src/app/mod_tests/mod.rs b/crates/hc-tui/src/app/mod_tests/mod.rs
-index 68ea7e4..794f33f 100644
+index 5249cba..e246b2c 100644
 --- a/crates/hc-tui/src/app/mod_tests/mod.rs
 +++ b/crates/hc-tui/src/app/mod_tests/mod.rs
-@@ -59,6 +59,7 @@ mod machines_popup;
+@@ -61,6 +61,7 @@ mod machines_popup;
  mod mouse_selection;
  mod mouse_tracking;
  mod narrow;
@@ -730,10 +730,10 @@ index 0000000..2cdd78e
 +    }
 +}
 diff --git a/crates/hc-tui/src/app/popup.rs b/crates/hc-tui/src/app/popup.rs
-index f2cf847..220befa 100644
+index d081a78..988fe5e 100644
 --- a/crates/hc-tui/src/app/popup.rs
 +++ b/crates/hc-tui/src/app/popup.rs
-@@ -176,6 +176,10 @@ impl App {
+@@ -180,6 +180,10 @@ impl App {
                  Err(error) => self.show_notice("Command unavailable", &error),
              },
              CustomCommandAction::Popup => self.spawn_popup(command),
@@ -761,7 +761,7 @@ index e081372..4f25001 100644
                      self.on_core_start(report);
                      kind = WakeKind::View;
 diff --git a/crates/hc-tui/src/app/shared.rs b/crates/hc-tui/src/app/shared.rs
-index 1348709..ef9f67d 100644
+index 6a006db..b106bc0 100644
 --- a/crates/hc-tui/src/app/shared.rs
 +++ b/crates/hc-tui/src/app/shared.rs
 @@ -20,6 +20,7 @@ impl App {
@@ -785,28 +785,28 @@ index c0513de..5015f18 100644
  
      /// A watcher publish: refresh the projection + pane target policy.
 diff --git a/crates/hc-tui/src/config/command_keybind.rs b/crates/hc-tui/src/config/command_keybind.rs
-index c4e3eb4..ce47944 100644
+index 34040a0..b56ad1e 100644
 --- a/crates/hc-tui/src/config/command_keybind.rs
 +++ b/crates/hc-tui/src/config/command_keybind.rs
-@@ -26,6 +26,9 @@ pub struct CommandKeybindConfig {
-     /// the connected core. Under `--remote`, that is the SSH/core host, not
-     /// the computer running the hc-tui client.
-     pub machine: Option<String>,
+@@ -29,6 +29,9 @@ pub struct CommandKeybindConfig {
+     /// hc-tui only, `type = "pane"`: open the pane zoomed over the tab.
+     /// Default: true. `false` keeps it a plain split.
+     pub zoom: Option<bool>,
 +    /// Native focus direction used by a `navigate` command which declines
 +    /// the key. Navigation commands run only on the focused pane's machine.
 +    pub direction: Option<NavigationDirection>,
  }
  
  impl CommandKeybindConfig {}
-@@ -41,6 +44,7 @@ impl Default for CommandKeybindConfig {
-             height: None,
+@@ -45,6 +48,7 @@ impl Default for CommandKeybindConfig {
              persistent: None,
              machine: None,
+             zoom: None,
 +            direction: None,
          }
      }
  }
-@@ -53,4 +57,14 @@ pub enum CommandKeybindType {
+@@ -57,4 +61,14 @@ pub enum CommandKeybindType {
      Pane,
      Popup,
      PluginAction,
@@ -822,10 +822,10 @@ index c4e3eb4..ce47944 100644
 +    Right,
  }
 diff --git a/crates/hc-tui/src/config/keybinds.rs b/crates/hc-tui/src/config/keybinds.rs
-index 1a2d062..b2c243b 100644
+index e8dabba..7084fb4 100644
 --- a/crates/hc-tui/src/config/keybinds.rs
 +++ b/crates/hc-tui/src/config/keybinds.rs
-@@ -354,6 +354,7 @@ pub enum CustomCommandAction {
+@@ -356,6 +356,7 @@ pub enum CustomCommandAction {
      Pane,
      Popup,
      PluginAction,
@@ -834,7 +834,7 @@ index 1a2d062..b2c243b 100644
  
  #[path = "keybind_parsing.rs"]
 diff --git a/crates/hc-tui/src/config/registry.rs b/crates/hc-tui/src/config/registry.rs
-index 50bceeb..7545a85 100644
+index c3865b6..da4ed75 100644
 --- a/crates/hc-tui/src/config/registry.rs
 +++ b/crates/hc-tui/src/config/registry.rs
 @@ -405,6 +405,25 @@ fn append_custom_command_bindings(
@@ -864,12 +864,12 @@ index 50bceeb..7545a85 100644
          let mut width = None;
          let mut height = None;
 diff --git a/docs/keys.md b/docs/keys.md
-index ae3d2e5..7f50b05 100644
+index b848196..fa84990 100644
 --- a/docs/keys.md
 +++ b/docs/keys.md
-@@ -353,6 +353,27 @@ terminal was focused. `machine = "local"` on a `pane`, `plugin_action` or persis
- a diagnostic, as is any value other than `"focused"` or `"local"`. Explicit `machine = "focused"` is the default
- and is accepted silently.
+@@ -372,6 +372,27 @@ zoom = false
+ Several of these panes can be open at once; each one closes with its own command. `zoom` on any other command type is
+ ignored with a diagnostic.
  
 +### Conditional pane navigation
 +
