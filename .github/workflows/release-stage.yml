@@ -1,6 +1,6 @@
 name: Stage release
 
-# Shared by the manual tag release (draft only; a human publishes) and the
+# Shared by the manual tag release (draft only; published separately) and the
 # scheduled auto-release (publish after verification). One copy of the
 # stage/verify/publish logic so the two paths cannot drift. The per-tag
 # concurrency group serializes stage jobs across both callers so a manual

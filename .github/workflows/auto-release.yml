@@ -153,7 +153,7 @@ jobs:
             # The locked recipe must be the upstream stable tree, and the
             # locked state must be auto-release provenance: a bot lock
             # commit on main or a bot-annotated auto-release tag. A manual
-            # pin bump or manual tag stays behind the human publish gate.
+            # pin bump or manual tag follows the publish procedure in README.md.
             test "$(jq -er .upstream.commit build.lock)" = "$upstream_commit"
             test "$(jq -er .upstream.ghostty build.lock)" = "$upstream_ghostty"
             lock_commit=$(git log -1 --format=%H -- build.lock)
