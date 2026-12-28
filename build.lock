@@ -1,17 +1,23 @@
 {
   "schema": 1,
-  "release": "v0.1.59-nav.1",
-  "version": "0.1.59",
+  "release": "v0.1.61-nav.1",
+  "version": "0.1.61",
   "publisher": "cgraf78",
   "rust": "1.101.0",
   "zig": "0.16.0",
   "upstream": {
-    "tag": "v0.1.59",
-    "commit": "a98a2d6e06f075ba9eae4ffc8b6e94b0eb30e814",
+    "tag": "v0.1.61",
+    "commit": "d1ad7b46906772dfdac5007239dbfb16d6ab3f08",
     "ghostty": "1e5cdb865807abc990181efb8ebfa9122955cce2"
   },
   "local_patches": [
-    {"file": "hc-tui-build-label.patch", "sha256": "e3b355b6514617ff23c8e75014e0c4c468af392627a51f492839f69a3ef393ac"},
-    {"file": "hc-tui-navigation.patch", "sha256": "6a24d540f85927b00c0623292da57b367c2dfff3641d7c6539e2d6d4bca382b9"}
+    {
+      "file": "hc-tui-build-label.patch",
+      "sha256": "e3b355b6514617ff23c8e75014e0c4c468af392627a51f492839f69a3ef393ac"
+    },
+    {
+      "file": "hc-tui-navigation.patch",
+      "sha256": "6a24d540f85927b00c0623292da57b367c2dfff3641d7c6539e2d6d4bca382b9"
+    }
   ]
 }
