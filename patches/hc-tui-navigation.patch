@@ -106,14 +106,12 @@ diff --git a/crates/hc-tui/src/app/mod_tests/mod.rs b/crates/hc-tui/src/app/mod_
 index 5249cba..e246b2c 100644
 --- a/crates/hc-tui/src/app/mod_tests/mod.rs
 +++ b/crates/hc-tui/src/app/mod_tests/mod.rs
-@@ -61,6 +61,7 @@ mod machines_popup;
- mod mouse_selection;
+@@ -62,4 +62,5 @@ mod mouse_selection;
  mod mouse_tracking;
  mod narrow;
 +mod navigation_command;
  mod navigator_waiting;
  mod observer_policy_tests;
- mod page_keys;
 diff --git a/crates/hc-tui/src/app/mod_tests/navigation_command.rs b/crates/hc-tui/src/app/mod_tests/navigation_command.rs
 new file mode 100644
 index 0000000..42daf9b
