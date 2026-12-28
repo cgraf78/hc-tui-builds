@@ -55,12 +55,12 @@ jobs:
           persist-credentials: false
       - name: Replay exact reviewed source
         run: python3 scripts/build.py prepare .source
-      - uses: cgraf78/actions/.github/actions/rust-toolchain@a7a8250a3d67e5e74cab10e2eb738d3e0cad0fe6
+      - uses: cgraf78/actions/.github/actions/rust-toolchain@90e8fbca21705659b3b5a50709310c0e4ee476c6
         with:
           toolchain: ${{ needs.plan.outputs.rust }}
           components: rustfmt, clippy
           targets: ${{ matrix.target }}
-      - uses: cgraf78/actions/.github/actions/musl-build-prereqs@a7a8250a3d67e5e74cab10e2eb738d3e0cad0fe6
+      - uses: cgraf78/actions/.github/actions/musl-build-prereqs@90e8fbca21705659b3b5a50709310c0e4ee476c6
         if: runner.os == 'Linux'
       - name: Install the pinned Zig compiler
         run: |
