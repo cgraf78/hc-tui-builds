@@ -75,7 +75,7 @@ jobs:
           main_sha=$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq '.commit.sha')
           if [[ $parent != "$main_sha" ]]; then
             touched=$(gh api "repos/$GITHUB_REPOSITORY/compare/$parent...$main_sha" \
-              --jq '[.files[].filename | select(. == "build.lock" or . == "development.lock" or startswith("patches/"))] | length')
+              --jq '[.files[] | .filename, (.previous_filename // empty) | select(. == "build.lock" or . == "development.lock" or startswith("patches/"))] | length')
             if [[ $touched != 0 ]]; then
               gh pr close "$number" --comment 'Superseded: main moved the recipe since this rebase branched. A fresh Upstream health run regenerates it.'
               gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$BRANCH" || true

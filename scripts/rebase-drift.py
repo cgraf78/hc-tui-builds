@@ -172,6 +172,7 @@ def rebase(plan: dict, candidate: str, remote: str) -> dict:
             after = commit_tree(src, f"local patch {name} rebased")
             after_tree = out(src, "rev-parse", f"{after}^{{tree}}").decode().strip()
             checkout(src, before)
+            differing = set()
             if applies(src, delta):
                 apply(src, delta)
                 applied = commit_tree(src, f"local patch {name}")
@@ -180,6 +181,10 @@ def rebase(plan: dict, candidate: str, remote: str) -> dict:
                 # Applies cleanly but lands a different tree than the
                 # cherry-pick (e.g. duplicate absorbed addition): an
                 # override must replace the differing paths.
+                differing = set(
+                    out(src, "diff", "--name-only", "--no-renames", "-z", applied, after)
+                    .decode().split("\0")[:-1]
+                )
                 checkout(src, before)
             release_paths = patch_paths(src, delta)
             if out(src, "rev-parse", f"{after}^{{tree}}") == out(
@@ -209,7 +214,9 @@ def rebase(plan: dict, candidate: str, remote: str) -> dict:
             replaced = {
                 path for path in release_paths
                 if not applies(src, delta, f"--include={path}")
-            }
+            } | (differing & release_paths)
+            if differing and not differing <= release_paths:
+                raise Conflict(f"rebased {name} differs outside the release patch")
             while True:
                 checkout(src, before)
                 exclude = tuple(f"--exclude={path}" for path in sorted(replaced))
@@ -235,6 +242,8 @@ def rebase(plan: dict, candidate: str, remote: str) -> dict:
                 apply(src, override)
             if out(src, "write-tree").decode().strip() != after_tree:
                 raise Conflict(f"override for {name} does not reconstruct the rebase")
+            if not replaced:
+                raise Conflict(f"rebased {name} produced an empty replaced set")
             overrides.append({
                 "file": name,
                 "sha256": hashlib.sha256(override).hexdigest(),

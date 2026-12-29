@@ -90,6 +90,12 @@ jobs:
           rc=$?
           set -e
           if [[ $rc == 3 ]]; then
+            # Advisory stands even when candidate prepare was clean via
+            # existing overrides: a cherry-pick conflict is divergence
+            # the empty advisory must not clear.
+            message="Upstream patch drift on development HEAD $BASE. Review before adopting it."
+            printf '%s\n' "$message" > "$RUNNER_TEMP/advisories.txt"
+            echo "::warning title=hc-tui upstream patch drift::$message"
             echo 'Mechanical rebase conflicted; advisory stands for judgment fixup.' >> "$GITHUB_STEP_SUMMARY"
             echo 'pr=false' >> "$GITHUB_OUTPUT"
             exit 0
