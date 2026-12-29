@@ -1,0 +1,15 @@
+diff --git a/crates/hc-tui/src/app/key_routing.rs b/crates/hc-tui/src/app/key_routing.rs
+index 193504c..ab30587 100644
+--- a/crates/hc-tui/src/app/key_routing.rs
++++ b/crates/hc-tui/src/app/key_routing.rs
+@@ -358,6 +358,10 @@ impl App {
+                 None
+             }
+             Some(crate::input::KeybindMatch::Command(command)) => {
++                if let crate::config::CustomCommandAction::Navigate(direction) = command.action {
++                    self.start_navigation(&command.command, direction, key);
++                    return None;
++                }
+                 self.run_custom_command(&command);
+                 None
+             }

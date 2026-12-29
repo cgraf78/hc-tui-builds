@@ -11,6 +11,7 @@ import sys
 import tarfile
 import tempfile
 import tomllib
+from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -26,6 +27,7 @@ SHA256 = re.compile(r"[a-f0-9]{64}")
 VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
 PUBLISHER = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?")
 PATCH_NAME = re.compile(r"hc-tui-[a-z0-9]+(?:-[a-z0-9]+)*\.patch")
+GIT_PATH = re.compile(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*")
 GHOSTTY = "vendor/ghostty"
 ARCHIVE_MEMBERS = {
     "./LICENSE": "LICENSE",
@@ -52,6 +54,14 @@ class GitFailure(BuildError):
 
 class ReplayConflict(BuildError):
     """A reviewed delta did not apply to the checked-out tree."""
+
+
+@dataclass(frozen=True)
+class DevelopmentOverride:
+    """Replacement hunks for a reviewed subset of an existing release patch."""
+
+    paths: tuple[str, ...]
+    delta: bytes
 
 
 def git(cwd: Path, *args: str, stdin: bytes | None = None) -> bytes:
@@ -93,9 +103,11 @@ def require_tag(repo: Path, remote: str, ref: str, expected: str) -> None:
         raise BuildError(f"remote {ref} is not at the verified recipe commit {expected}")
 
 
-def apply_delta(src: Path, delta: bytes, label: str) -> None:
+def apply_delta(
+    src: Path, delta: bytes, label: str, *, exclude: tuple[str, ...] = ()
+) -> None:
     """Separate non-applicability from Git and recipe failures for health checks."""
-    args = ("--index", "--whitespace=nowarn", "-")
+    args = ("--index", "--whitespace=nowarn", *(f"--exclude={path}" for path in exclude), "-")
     try:
         git(src, "apply", "--check", *args, stdin=delta)
     except GitFailure as error:
@@ -202,6 +214,76 @@ def source_tree(plan: dict, src: Path, *, candidate_base: str | None = None) -> 
     return git(src, "write-tree").decode().strip()
 
 
+def development_overrides(plan: dict) -> dict[str, DevelopmentOverride]:
+    """Read optional compatibility hunks that are never part of a release plan.
+
+    Development overrides let the exact release patches keep replaying on
+    the pinned stable while a reviewed subset of their paths is replaced
+    on a development candidate base (see scripts/rebase-drift.py). They
+    are candidate-only: pinned preparation never reads them.
+    """
+    path = ROOT / "development.lock"
+    if not path.exists() and not path.is_symlink():
+        return {}
+    if path.is_symlink() or not path.is_file():
+        raise BuildError("development.lock must be a regular file")
+    lock = json.loads(path.read_text(encoding="utf-8"))
+    if (
+        not isinstance(lock, dict)
+        or lock.keys() != {"schema", "verified_on", "overrides"}
+        or lock["schema"] != 1
+        or not isinstance(lock["verified_on"], str)
+        or not SHA.fullmatch(lock["verified_on"])
+        or not isinstance(lock["overrides"], list)
+    ):
+        raise BuildError("invalid development.lock schema")
+    release_patches = {patch["file"]: patch["sha256"] for patch in plan["local_patches"]}
+    overrides = {}
+    for entry in lock["overrides"]:
+        if (
+            not isinstance(entry, dict)
+            or entry.keys() != {"file", "sha256", "release_sha256", "replaces"}
+            or not isinstance(entry["file"], str)
+            or entry["file"] not in release_patches
+            or entry["file"] in overrides
+            or not isinstance(entry["sha256"], str)
+            or not SHA256.fullmatch(entry["sha256"])
+            or not isinstance(entry["replaces"], list)
+            or not entry["replaces"]
+        ):
+            raise BuildError("invalid development patch override")
+        name = entry["file"]
+        if entry["release_sha256"] != release_patches[name]:
+            raise BuildError(f"development override for {name}: release patch no longer matches")
+        paths = entry["replaces"]
+        if any(
+            not isinstance(value, str)
+            or not GIT_PATH.fullmatch(value)
+            or {".", ".."}.intersection(value.split("/"))
+            for value in paths
+        ) or len(paths) != len(set(paths)):
+            raise BuildError(f"development override for {name} needs unique literal Git paths")
+        delta = read_patch(ROOT / "patches" / "development" / name, entry["sha256"])
+        overrides[name] = DevelopmentOverride(tuple(paths), delta)
+    return overrides
+
+
+def patch_paths(src: Path, delta: bytes) -> set[str]:
+    """Read the destinations in Git's NUL-terminated patch summary."""
+    if not delta:
+        # An empty override means upstream now supplies the replaced
+        # paths' behavior; it edits nothing itself.
+        return set()
+    output = git(src, "apply", "--numstat", "-z", "-", stdin=delta)
+    paths = set()
+    for record in output.rstrip(b"\0").split(b"\0"):
+        fields = record.split(b"\t", 2)
+        if len(fields) != 3 or not fields[2]:
+            raise BuildError("development overrides require ordinary Git patch paths")
+        paths.add(fields[2].decode("utf-8"))
+    return paths
+
+
 def prepare(
     plan: dict, dest: Path, remote: str = UPSTREAM, candidate_base: str | None = None
 ) -> str:
@@ -229,8 +311,35 @@ def prepare(
         # Fetch the declared submodule before applying patches, from its
         # reviewed upstream URL. Verify the gitlink again after replay.
         git(src, "submodule", "update", "--init", "--depth=1", "--", GHOSTTY)
+        overrides = development_overrides(plan) if candidate_base is not None else {}
         for name, delta in patches:
-            apply_delta(src, delta, name)
+            label = f"local patch {name} on {base}"
+            if override := overrides.get(name):
+                replaced = set(override.paths)
+                if not replaced <= patch_paths(src, delta):
+                    raise BuildError(
+                        f"development override for {name} lists unpatched release paths"
+                    )
+                if not patch_paths(src, override.delta) <= replaced:
+                    raise BuildError(
+                        f"development override for {name} has edits outside its replacement paths"
+                    )
+                apply_delta(src, delta, label, exclude=override.paths)
+                before = git(src, "write-tree").decode().strip()
+                if override.delta:
+                    apply_delta(
+                        src, override.delta, f"development override for {name} on {base}"
+                    )
+                # The patch summary only shows the destination of a rename.
+                # Inspect the staged delta without rename detection so a
+                # replacement cannot also delete an unlisted source file.
+                changed = git(src, "diff", "--cached", "--name-only", "--no-renames", "-z", before)
+                if not set(changed.decode().split("\0")[:-1]) <= replaced:
+                    raise BuildError(
+                        f"development override for {name} has edits outside its replacement paths"
+                    )
+            else:
+                apply_delta(src, delta, label)
         tree = source_tree(plan, src, candidate_base=candidate_base)
         src.rename(dest)
     return tree

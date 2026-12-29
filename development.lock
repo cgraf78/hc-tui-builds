@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "verified_on": "62fe97916feb2707ac86aac37743fb38347ab6b6",
+  "overrides": [
+    {
+      "file": "hc-tui-navigation.patch",
+      "sha256": "41c0067018be0fd0535c42d84b32efcba5eec9c88f0fedee9df810fc90c5354d",
+      "release_sha256": "b595708b6314e7ee3cdada49b309822316079b8fadd98b2dfec93b0602c46252",
+      "replaces": [
+        "crates/hc-tui/src/app/key_routing.rs"
+      ]
+    }
+  ]
+}
