@@ -54,8 +54,30 @@ reports upstream releases, and independently replays the same patches
 on development HEAD. Patch conflicts produce an advisory in the run
 summary and `ci-advisory-v1` dashboard artifact. Fetch, validation, and
 pinned replay errors fail the workflow. Dispatch with `require_head_replay`
-enabled to make a development conflict fail. This workflow never changes
-patches, locks, or releases.
+enabled to make a development conflict fail.
+
+### Development overrides and drift self-heal
+
+`development.lock` records the exact upstream commit the required
+development test replays, plus compatibility hunks in
+`patches/development/` for the subset of release-patch paths that no
+longer replay on development HEAD. Overrides are candidate-only: the
+exact release patches still replay on the pinned stable, and each
+override ties to its release patch by `release_sha256`. An empty
+override means upstream now supplies that behavior; drop the patch at
+the next stable pin move.
+
+When health finds drift, it rebases mechanically itself
+(`scripts/rebase-drift.py`): a clean cherry-pick of the local patches
+onto development HEAD becomes updated overrides in an
+`auto/drift-rebase-<candidate>` PR touching only `development.lock` and
+`patches/development/`, never `build.lock`. The PR merges itself when
+Tests pass, then health is dispatched again so the advisory clears. A
+true conflict leaves the advisory standing for a judgment fixup. Clean
+health also prunes overrides upstream no longer needs. When a stable
+cut makes the exact release patch conflict, promote the override hunks
+into the release patch, update its `build.lock` digest, and remove or
+retie the override in the same change as the pin move.
 
 ## Publish and choose a build
 

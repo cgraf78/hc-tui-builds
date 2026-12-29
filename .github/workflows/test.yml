@@ -17,13 +17,68 @@ jobs:
   build:
     uses: ./.github/workflows/build.yml
 
+  development:
+    name: Development candidate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Replay on the reviewed development commit
+        id: plan
+        run: |
+          set -euo pipefail
+          # Keep PR checks deterministic. Upstream health separately
+          # replays against moving HEAD and rebases any new drift.
+          base=$(jq -er '.verified_on | strings | select(test("^[a-f0-9]{40}$"))' development.lock)
+          python3 scripts/build.py prepare .candidate --candidate-base "$base"
+          plan=$(python3 scripts/build.py plan)
+          jq -r '"rust=\(.rust)", "zig=\(.zig)", "build_label=\(.build_label)"' <<< "$plan" >> "$GITHUB_OUTPUT"
+      - uses: cgraf78/actions/.github/actions/rust-toolchain@90e8fbca21705659b3b5a50709310c0e4ee476c6
+        with:
+          toolchain: ${{ steps.plan.outputs.rust }}
+      - uses: cgraf78/actions/.github/actions/musl-build-prereqs@90e8fbca21705659b3b5a50709310c0e4ee476c6
+      - name: Install the pinned Zig compiler
+        env:
+          ZIG_VERSION: ${{ steps.plan.outputs.zig }}
+        run: |
+          set -euo pipefail
+          .candidate/tools/install-zig.sh "$RUNNER_TEMP/hc-tui-zig"
+          test "$("$RUNNER_TEMP/hc-tui-zig/zig" version)" = "$ZIG_VERSION"
+          echo "$RUNNER_TEMP/hc-tui-zig" >> "$GITHUB_PATH"
+      - name: Fetch locked Ghostty packages
+        working-directory: .candidate
+        run: tools/fetch-zig-deps.sh zig
+      - name: Test navigation regressions on the candidate
+        working-directory: .candidate
+        env:
+          GIT_CONFIG_NOSYSTEM: '1'
+          GIT_CONFIG_GLOBAL: /dev/null
+          HC_TUI_BUILD_LABEL: ${{ steps.plan.outputs.build_label }}
+        run: |
+          set -euo pipefail
+          # Cargo accepts a filter that matches zero tests. Assert the
+          # reviewed navigation regressions were built on this candidate.
+          tests=$(cargo test --locked -p hc-tui --lib -- --list)
+          grep -Fx 'app::navigation_command::tests::interprets_only_explicit_normal_exit_codes: test' <<< "$tests"
+          cargo test --locked -p hc-tui --lib navigation_command
+          tests=$(cargo test --locked -p hc-tui --test cli -- --list)
+          grep -Fx 'version_prints_name_and_package_version: test' <<< "$tests"
+          cargo test --locked -p hc-tui --test cli
+
   required:
     name: Required
     if: always()
-    needs: build
+    needs: [build, development]
     runs-on: ubuntu-24.04
     env:
       BUILD_RESULT: ${{ needs.build.result }}
+      DEVELOPMENT_RESULT: ${{ needs.development.result }}
     steps:
-      - name: Require the verified native package set
-        run: test "$BUILD_RESULT" = success
+      - name: Require the verified package set and development candidate
+        run: |-
+          set -euo pipefail
+          printf 'Packaged targets: %s\nDevelopment candidate: %s\n' "$BUILD_RESULT" "$DEVELOPMENT_RESULT"
+          test "$BUILD_RESULT" = success
+          test "$DEVELOPMENT_RESULT" = success
