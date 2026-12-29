@@ -1,8 +1,8 @@
 diff --git a/crates/hc-tui/src/app/key_routing.rs b/crates/hc-tui/src/app/key_routing.rs
-index 193504c..ab30587 100644
+index d39d30d..9cbfe2d 100644
 --- a/crates/hc-tui/src/app/key_routing.rs
 +++ b/crates/hc-tui/src/app/key_routing.rs
-@@ -358,6 +358,10 @@ impl App {
+@@ -366,6 +366,10 @@ impl App {
                  None
              }
              Some(crate::input::KeybindMatch::Command(command)) => {
@@ -13,3 +13,19 @@ index 193504c..ab30587 100644
                  self.run_custom_command(&command);
                  None
              }
+diff --git a/crates/hc-tui/src/app/runtime.rs b/crates/hc-tui/src/app/runtime.rs
+index 28f6d56..058b119 100644
+--- a/crates/hc-tui/src/app/runtime.rs
++++ b/crates/hc-tui/src/app/runtime.rs
+@@ -328,6 +328,11 @@ impl App {
+                     self.on_store_event(event);
+                     kind = WakeKind::View;
+                 },
++                result = self.navigation_command.result() => {
++                    self.on_navigation_command(result);
++                    dirty = true;
++                    kind = WakeKind::Input;
++                },
+                 report = Self::core_start_report(&mut self.core_start) => {
+                     self.on_core_start(report);
+                     kind = WakeKind::View;
