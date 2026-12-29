@@ -31,6 +31,7 @@ jobs:
     timeout-minutes: 10
     env:
       GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
       BRANCH: ${{ github.event.workflow_run.head_branch }}
       HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
     steps:
@@ -54,7 +55,14 @@ jobs:
             exit 1
           fi
           # Scope fence: only development overrides may merge this way.
-          files=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$number/files" --paginate --jq '.[].filename')
+          files=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$number/files" --paginate \
+            --jq '.[] | .filename, (.previous_filename // empty)')
+          listed=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$number/files" --paginate --jq 'length' | awk '{s+=$1} END {print s}')
+          changed_files=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$number" --jq '.changed_files')
+          if [[ $listed != "$changed_files" ]]; then
+            echo "::error::PR #$number file list incomplete ($listed of $changed_files)"
+            exit 1
+          fi
           while IFS= read -r path; do
             case "$path" in
               development.lock|patches/development/*) ;;
@@ -70,6 +78,7 @@ jobs:
               --jq '[.files[].filename | select(. == "build.lock" or . == "development.lock" or startswith("patches/"))] | length')
             if [[ $touched != 0 ]]; then
               gh pr close "$number" --comment 'Superseded: main moved the recipe since this rebase branched. A fresh Upstream health run regenerates it.'
+              gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$BRANCH" || true
               gh workflow run health.yml --ref main
               echo "PR #$number closed as stale; health redispatched." >> "$GITHUB_STEP_SUMMARY"
               exit 0

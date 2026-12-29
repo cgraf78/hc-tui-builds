@@ -163,10 +163,6 @@ def rebase(plan: dict, candidate: str, remote: str) -> dict:
         overrides = []
         for (name, delta, release_sha), pinned_commit in zip(local, pinned_commits):
             before = out(src, "rev-parse", "HEAD").decode().strip()
-            if applies(src, delta):
-                apply(src, delta)
-                commit_tree(src, f"local patch {name}")
-                continue
             pick = git(src, "cherry-pick", "--no-commit", pinned_commit, check=False)
             if pick.returncode:
                 git(src, "cherry-pick", "--abort", check=False)
@@ -174,6 +170,17 @@ def rebase(plan: dict, candidate: str, remote: str) -> dict:
                 raise Conflict(f"local patch {name} conflicts on candidate")
             git(src, "add", "-A")
             after = commit_tree(src, f"local patch {name} rebased")
+            after_tree = out(src, "rev-parse", f"{after}^{{tree}}").decode().strip()
+            checkout(src, before)
+            if applies(src, delta):
+                apply(src, delta)
+                applied = commit_tree(src, f"local patch {name}")
+                if out(src, "rev-parse", f"{applied}^{{tree}}").decode().strip() == after_tree:
+                    continue
+                # Applies cleanly but lands a different tree than the
+                # cherry-pick (e.g. duplicate absorbed addition): an
+                # override must replace the differing paths.
+                checkout(src, before)
             release_paths = patch_paths(src, delta)
             if out(src, "rev-parse", f"{after}^{{tree}}") == out(
                 src, "rev-parse", f"{before}^{{tree}}"
@@ -226,9 +233,7 @@ def rebase(plan: dict, candidate: str, remote: str) -> dict:
             # Verify the override reconstructs the cherry-picked tree.
             if override:
                 apply(src, override)
-            if out(src, "write-tree").decode().strip() != out(
-                src, "rev-parse", f"{after}^{{tree}}"
-            ).decode().strip():
+            if out(src, "write-tree").decode().strip() != after_tree:
                 raise Conflict(f"override for {name} does not reconstruct the rebase")
             overrides.append({
                 "file": name,
