@@ -118,9 +118,9 @@ jobs:
         run: |-
           set -euo pipefail
           gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
-            --verify-tag --target "$RELEASE_REF" --draft --prerelease \
+            --verify-tag --target "$RELEASE_REF" --draft \
             --title "hc-tui $RELEASE_TAG" \
-            --notes 'Pinned hc-tui source, Ghostty and patches are recorded in snapshot.lock. Publication does not change the Dotfiles pin.' \
+            --notes 'Pinned hc-tui source, Ghostty and patches are recorded in snapshot.lock. Dotfiles floats to the latest release through Shdeps.' \
             dist/hc-tui-*.tar.gz dist/snapshot.lock dist/SHA256SUMS
           gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
             --json isDraft,isPrerelease,tagName,assets > "$RUNNER_TEMP/hc-tui-release.json"

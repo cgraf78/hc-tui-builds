@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "release": "v0.1.67-nav.2",
+  "release": "v0.1.67-nav.3",
   "version": "0.1.67",
   "publisher": "cgraf78",
   "rust": "1.101.0",

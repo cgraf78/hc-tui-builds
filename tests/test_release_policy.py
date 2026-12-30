@@ -14,8 +14,8 @@ def upstream(tag, *, draft=False, prerelease=False):
     return {"tag_name": tag, "draft": draft, "prerelease": prerelease}
 
 
-def downstream(tag, *, draft=False, prerelease=True, immutable=True, assets=None):
-    # Published downstream releases keep the prerelease flag by design.
+def downstream(tag, *, draft=False, prerelease=False, immutable=True, assets=None):
+    # Published downstream releases are full releases consumers float to.
     names = (
         assets
         if assets is not None
@@ -74,6 +74,70 @@ class ReleasePolicyTests(unittest.TestCase):
     def test_malformed_stable_tag_fails_visibly(self):
         with self.assertRaises(release_policy.PolicyError):
             release_policy.decide(self.plan, upstream("release-0.9.6"), [])
+
+    def test_prerelease_downstream_release_does_not_cover(self):
+        # Historical prereleases are ignored: consumers float to the
+        # latest full release, so only that counts as coverage.
+        with self.assertRaises(release_policy.PolicyError):
+            release_policy.decide(
+                self.plan,
+                upstream("v0.9.6"),
+                [downstream("v0.9.5-pr5457.4", prerelease=True)],
+            )
+        decision = release_policy.decide(
+            self.plan,
+            upstream("v0.9.5"),
+            [
+                downstream("v0.9.5-pr5457.4", prerelease=True),
+                downstream("v0.9.5-pr5457.5"),
+            ],
+        )
+        self.assertEqual(decision["action"], "none")
+
+    def test_latest_regression_fails_visibly(self):
+        with self.assertRaises(release_policy.PolicyError):
+            release_policy.decide(
+                self.plan,
+                upstream("v0.9.6"),
+                [downstream("v0.9.5-pr5457.5"), downstream("v0.9.6-pr5457.1")],
+            )
+
+    def test_stranded_prerelease_fails_visibly(self):
+        with self.assertRaises(release_policy.PolicyError):
+            release_policy.decide(
+                self.plan,
+                upstream("v0.9.5"),
+                [downstream("v0.9.5-pr5457.4", prerelease=True)],
+            )
+
+    def test_latest_revision_regression_fails_visibly(self):
+        with self.assertRaises(release_policy.PolicyError):
+            release_policy.decide(
+                self.plan,
+                upstream("v0.9.5"),
+                [downstream("v0.9.5-pr5457.3"), downstream("v0.9.5-pr5457.4")],
+            )
+
+    def test_stranded_revision_prerelease_fails_visibly(self):
+        plan = copy.deepcopy(self.plan)
+        plan["release"] = "v0.9.5-pr5457.5"
+        with self.assertRaises(release_policy.PolicyError):
+            release_policy.decide(
+                plan,
+                upstream("v0.9.5"),
+                [
+                    downstream("v0.9.5-pr5457.5", prerelease=True),
+                    downstream("v0.9.5-pr5457.4"),
+                ],
+            )
+
+    def test_unparseable_latest_fails_visibly(self):
+        with self.assertRaises(release_policy.PolicyError):
+            release_policy.decide(
+                self.plan,
+                upstream("v0.9.5"),
+                [downstream("v0.9.5"), downstream("v0.9.5-pr5457.4")],
+            )
 
     def test_draft_downstream_release_does_not_cover(self):
         decision = release_policy.decide(
@@ -198,8 +262,8 @@ class CoverageIntegrityTests(unittest.TestCase):
             self.plan,
             upstream("v0.9.5"),
             [
-                downstream("v0.9.0-pr5457.1", immutable=False, assets=[]),
                 downstream("v0.9.5-pr5457.4"),
+                downstream("v0.9.0-pr5457.1", immutable=False, assets=[]),
             ],
         )
         self.assertEqual(decision["action"], "none")

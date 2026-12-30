@@ -330,7 +330,7 @@ class HcTuiTests(unittest.TestCase):
         draft = {
             "tagName": self.plan["release"],
             "isDraft": True,
-            "isPrerelease": True,
+            "isPrerelease": False,
             "isImmutable": False,
             "assets": [
                 {"name": name, "digest": f"sha256:{build.digest(dist / name)}"} for name in names
@@ -345,3 +345,8 @@ class HcTuiTests(unittest.TestCase):
         with self.assertRaises(build.BuildError):
             build.verify_upload(self.plan, dist, published, published=True)
         build.verify_upload(self.plan, dist, {**published, "isImmutable": True}, published=True)
+        with self.assertRaises(build.BuildError):
+            build.verify_upload(
+                self.plan, dist, {**published, "isImmutable": True, "isPrerelease": True},
+                published=True,
+            )
