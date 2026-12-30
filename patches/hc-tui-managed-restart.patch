@@ -1,0 +1,672 @@
+diff --git a/crates/hc-tui/src/app/init.rs b/crates/hc-tui/src/app/init.rs
+index 9c46cbb870230d63e5c079c090069e728757a340..bb549311b1aee869fa6f15ecb0c04032b765178f 100644
+--- a/crates/hc-tui/src/app/init.rs
++++ b/crates/hc-tui/src/app/init.rs
+@@ -144,6 +144,7 @@ impl App {
+             seams: install_flow::default_seams(),
+             restart_ready: None,
+             restart: None,
++            managed_restart: None,
+             running_exe: None,
+             install_source: crate::install_source::InstallSource::Direct,
+             background_failure: None,
+diff --git a/crates/hc-tui/src/app/install_flow.rs b/crates/hc-tui/src/app/install_flow.rs
+index 8ec73d97bc0b92bc1c6722d5fdca653abccf0ed3..9de9a4eac8cc7ddf3cca7cf0aade65d31f264834 100644
+--- a/crates/hc-tui/src/app/install_flow.rs
++++ b/crates/hc-tui/src/app/install_flow.rs
+@@ -328,7 +328,7 @@ impl App {
+         self.restart = self
+             .install
+             .as_ref()
+-            .map(|install| install.plan.bin.clone());
++            .map(|install| crate::restart::Restart::installed(install.plan.bin.clone()));
+         self.update_state.show_on_startup_version = Some(latest);
+         self.persist_update_state();
+         self.restart_ready = None;
+@@ -337,7 +337,7 @@ impl App {
+     }
+ 
+     /// The installed binary to exec once the run loop has unwound.
+-    pub(crate) fn take_restart(&mut self) -> Option<std::path::PathBuf> {
++    pub(crate) fn take_restart(&mut self) -> Option<crate::restart::Restart> {
+         self.restart.take()
+     }
+ }
+diff --git a/crates/hc-tui/src/app/managed_restart.rs b/crates/hc-tui/src/app/managed_restart.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4a57a45e956037e165cb7d4353239461c3a14e7a
+--- /dev/null
++++ b/crates/hc-tui/src/app/managed_restart.rs
+@@ -0,0 +1,206 @@
++//! A package manager can approve a newer client by publishing a hard link
++//! to its verified installed executable at `active/hc-tui`. Only an explicit
++//! launcher opt-in enables polling. The native detach/exec path owns teardown.
++use crate::restart::{Identity, Restart, identity};
++use std::path::PathBuf;
++use std::time::{Duration, Instant};
++
++const INTERVAL: Duration = Duration::from_secs(10);
++
++/// Compare the downstream adjustment numerically as well as the upstream
++/// version: SemVer precedence ignores build metadata.
++fn version(line: &str) -> Option<(u64, u64, u64, u64)> {
++    let (base, rev) = line.strip_prefix("hc-tui ")?.split_once("+cgraf78.nav.")?;
++    let mut parts = base.split('.');
++    let numbers = (
++        parts.next()?.parse().ok()?,
++        parts.next()?.parse().ok()?,
++        parts.next()?.parse().ok()?,
++        rev.parse().ok()?,
++    );
++    (parts.next().is_none() && numbers.3 > 0).then_some(numbers)
++}
++
++pub(super) struct ManagedRestart {
++    installed: PathBuf,
++    active: PathBuf,
++    running: (u64, u64, u64, u64),
++    checked: Option<Identity>,
++    approved: Option<Identity>,
++    probe: Option<(Identity, tokio::task::JoinHandle<Option<String>>)>,
++    next: Instant,
++}
++
++impl ManagedRestart {
++    pub(super) fn from_env(env: &hc_proto::endpoint::Env, now: Instant) -> Option<Self> {
++        let installed = PathBuf::from(env.get(std::ffi::OsStr::new("HC_TUI_MANAGED_RESTART"))?);
++        if !installed.is_absolute() {
++            return None;
++        }
++        let installed = std::fs::canonicalize(installed.parent()?)
++            .ok()?
++            .join(installed.file_name()?);
++        let restart = Self::new(installed, &crate::cli::version_text(), now)?;
++        let exe = std::env::current_exe().ok()?;
++        // Linux appends " (deleted)" when the package manager has already
++        // replaced the executable. Only accept this exact name inside the
++        // opted-in installation, including after a cancelled restart.
++        let parent = std::fs::canonicalize(exe.parent()?).ok()?;
++        let name = exe.file_name()?.to_str()?;
++        (matches!(name, "hc-tui" | "hc-tui (deleted)")
++            && (Some(parent.as_path()) == restart.installed.parent()
++                || Some(parent.as_path()) == restart.active.parent()))
++        .then_some(restart)
++    }
++
++    fn new(installed: PathBuf, running: &str, now: Instant) -> Option<Self> {
++        if !installed.is_absolute() || installed.file_name()? != "hc-tui" {
++            return None;
++        }
++        let active = installed.parent()?.join("active/hc-tui");
++        Some(Self {
++            installed,
++            active,
++            running: version(running)?,
++            checked: None,
++            approved: None,
++            probe: None,
++            next: now + INTERVAL,
++        })
++    }
++
++    pub(super) fn deadline(&self) -> Instant {
++        self.next
++    }
++
++    /// Probe only an approved, replaced inode, and only when the caller is
++    /// ready to unwind. The alias keeps the approved bytes available even
++    /// if the installer replaces the ordinary entry during teardown.
++    pub(super) async fn check(&mut self, now: Instant, idle: bool) -> Option<Restart> {
++        if now < self.next {
++            return None;
++        }
++        self.next = now + INTERVAL;
++        // A version process may take time on a busy host or be refused by
++        // local executable policy. Keep the UI responsive while it runs.
++        if self
++            .probe
++            .as_ref()
++            .is_some_and(|(_, task)| task.is_finished())
++        {
++            let (candidate, task) = self.probe.take()?;
++            if let Some(reported) = task.await.ok().flatten()
++                && identity(&self.active) == Some(candidate)
++                && identity(&self.installed) == Some(candidate)
++            {
++                self.checked = Some(candidate);
++                self.approved = (version(&reported)? > self.running).then_some(candidate);
++            }
++        }
++        let candidate = identity(&self.active)?;
++        if identity(&self.installed) != Some(candidate) {
++            return None;
++        }
++        if idle && Some(candidate) == self.approved {
++            return Some(Restart::managed(
++                self.active.clone(),
++                self.installed.clone(),
++                candidate,
++            ));
++        }
++        if self.probe.is_none() && Some(candidate) != self.checked {
++            let active = self.active.clone();
++            self.probe = Some((
++                candidate,
++                tokio::spawn(async move {
++                    if identity(&active) != Some(candidate) {
++                        return None;
++                    }
++                    let reported = crate::update_run::probe_version(active.clone()).await?;
++                    (identity(&active) == Some(candidate)).then_some(reported)
++                }),
++            ));
++        }
++        None
++    }
++}
++
++impl Drop for ManagedRestart {
++    fn drop(&mut self) {
++        if let Some((_, task)) = self.probe.take() {
++            task.abort();
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::os::unix::fs::PermissionsExt;
++
++    #[test]
++    fn compares_full_patched_version() {
++        assert!(version("hc-tui 0.1.67+cgraf78.nav.10") > version("hc-tui 0.1.67+cgraf78.nav.2"));
++        assert!(version("hc-tui 0.1.68+cgraf78.nav.1") > version("hc-tui 0.1.67+cgraf78.nav.10"));
++        assert_eq!(version("hc-tui 0.1.67"), None);
++        assert_eq!(version("hc-tui 0.1.67+cgraf78.nav.0"), None);
++    }
++
++    #[tokio::test]
++    async fn activates_only_newer_matching_approved_bytes_when_idle() {
++        let scratch = crate::test_support::TestDir::new("hc-tui-managed-restart");
++        let root = scratch.path();
++        std::fs::create_dir(root.join("active")).unwrap();
++        let installed = root.join("hc-tui");
++        let active = root.join("active/hc-tui");
++        let install = |rev| {
++            let stage = root.join("stage");
++            std::fs::write(
++                &stage,
++                format!("#!/bin/sh\necho 'hc-tui 0.1.67+cgraf78.nav.{rev}'\n"),
++            )
++            .unwrap();
++            std::fs::set_permissions(&stage, std::fs::Permissions::from_mode(0o700)).unwrap();
++            std::fs::rename(stage, &installed).unwrap();
++        };
++        let approve = || {
++            let _ = std::fs::remove_file(&active);
++            std::fs::hard_link(&installed, &active).unwrap();
++        };
++        let now = Instant::now();
++        let mut restart =
++            ManagedRestart::new(installed.clone(), "hc-tui 0.1.67+cgraf78.nav.2", now).unwrap();
++        install(2);
++        approve();
++        assert_eq!(restart.check(now + INTERVAL, true).await, None);
++        wait_probe(&restart).await;
++        assert_eq!(restart.check(now + INTERVAL * 2, true).await, None);
++        install(1);
++        approve();
++        assert_eq!(restart.check(now + INTERVAL * 3, true).await, None);
++        wait_probe(&restart).await;
++        assert_eq!(restart.check(now + INTERVAL * 4, true).await, None);
++        install(3);
++        assert_eq!(restart.check(now + INTERVAL * 5, true).await, None);
++        approve();
++        assert_eq!(restart.check(now + INTERVAL * 6, false).await, None);
++        wait_probe(&restart).await;
++        assert_eq!(restart.check(now + INTERVAL * 7, false).await, None);
++        let activation = restart.check(now + INTERVAL * 8, true).await.unwrap();
++        assert_eq!(activation.program(), active);
++        assert!(activation.still_approved());
++        install(1);
++        approve();
++        assert!(!activation.still_approved());
++    }
++
++    async fn wait_probe(restart: &ManagedRestart) {
++        tokio::time::timeout(Duration::from_secs(5), async {
++            while !restart.probe.as_ref().unwrap().1.is_finished() {
++                tokio::task::yield_now().await;
++            }
++        })
++        .await
++        .unwrap();
++    }
++}
+diff --git a/crates/hc-tui/src/app/mod.rs b/crates/hc-tui/src/app/mod.rs
+index 2fe4f6ea107878a8158e03e0ad94130ad23f5acd..1f225e3e2855367994bc14f0d8751ffb77dbd2e2 100644
+--- a/crates/hc-tui/src/app/mod.rs
++++ b/crates/hc-tui/src/app/mod.rs
+@@ -61,6 +61,7 @@ mod layout_actions;
+ pub(crate) mod layout_mouse;
+ mod machine_diagnostics;
+ mod machines;
++mod managed_restart;
+ mod mouse;
+ mod mouse_tracking;
+ mod multipane;
+@@ -231,7 +232,8 @@ pub struct App {
+     restart_ready: Option<String>,
+     /// The installed binary `↵ restart` execs once the detach path
+     /// unwound (`releases`, `shutdown_panes`, terminal restore).
+-    restart: Option<std::path::PathBuf>,
++    restart: Option<crate::restart::Restart>,
++    managed_restart: Option<managed_restart::ManagedRestart>,
+     /// The executable whose directory an upgrade installs into; `None`
+     /// resolves `current_exe` when the card opens.
+     running_exe: Option<std::path::PathBuf>,
+diff --git a/crates/hc-tui/src/app/mod_tests/install_card.rs b/crates/hc-tui/src/app/mod_tests/install_card.rs
+index 3a0785a63b8f2406d5c065ba1ed4a5388015ba5e..ba99075e019284153c6bdb1af80cf30e909fee61 100644
+--- a/crates/hc-tui/src/app/mod_tests/install_card.rs
++++ b/crates/hc-tui/src/app/mod_tests/install_card.rs
+@@ -292,7 +292,7 @@ async fn enter_on_a_verified_install_marks_the_version_seen_and_leaves_for_the_r
+     press(&mut app, Key::Enter);
+     assert!(app.quitting, "the run loop unwinds the way a detach does");
+     assert!(app.update_modal.is_none());
+-    assert_eq!(app.take_restart(), Some(dir.join("hc-tui")));
++    assert_eq!(app.take_restart().unwrap().program(), dir.join("hc-tui"));
+     assert!(
+         app.take_restart().is_none(),
+         "the restart is handed back once"
+diff --git a/crates/hc-tui/src/app/navigation_command.rs b/crates/hc-tui/src/app/navigation_command.rs
+index 2cdd78ed63b8bad426a0380846de88c985cdfc70..e9b21686e30c0cec1c1cc65e295407bdf3a93103 100644
+--- a/crates/hc-tui/src/app/navigation_command.rs
++++ b/crates/hc-tui/src/app/navigation_command.rs
+@@ -83,6 +83,10 @@ pub(super) struct NavigationCommand {
+ }
+ 
+ impl NavigationCommand {
++    pub(super) fn idle(&self) -> bool {
++        self.pending.is_none() && self.held.is_empty()
++    }
++
+     /// Hold later input in order so a second navigation asks from the pane
+     /// the first selected, and text never overtakes the original key.
+     pub(super) fn hold(&mut self, event: &UiEvent) -> bool {
+diff --git a/crates/hc-tui/src/app/pane/input_bounds_tests.rs b/crates/hc-tui/src/app/pane/input_bounds_tests.rs
+index 802ba79b7a439e7f7fd895caf1af93dbf5a9c200..bcb10cf8757017bde939a8b0326303a90520e352 100644
+--- a/crates/hc-tui/src/app/pane/input_bounds_tests.rs
++++ b/crates/hc-tui/src/app/pane/input_bounds_tests.rs
+@@ -2,6 +2,18 @@
+ 
+ use super::*;
+ 
++#[tokio::test]
++async fn managed_restart_waits_for_one_unpainted_key() {
++    let (mut pane, mut rx, mut accept) = rig();
++    pane.want(Some(spec(Role::Active)));
++    let _core = serve(&mut accept, true).await;
++    step(&mut pane, &mut rx).await;
++    assert_eq!(pane.input_backlog().0, 0);
++    pane.key(&key('a'));
++    assert_eq!(pane.input_backlog().0, 1);
++    assert!(!pane.input_safe_to_restart());
++}
++
+ #[tokio::test]
+ async fn oversized_key_metadata_is_rejected_with_visible_overflow_accounting() {
+     for (text_bytes, raw_bytes) in [(300 * 1024, 0), (0, 300 * 1024), (150 * 1024, 150 * 1024)] {
+diff --git a/crates/hc-tui/src/app/pane/surface.rs b/crates/hc-tui/src/app/pane/surface.rs
+index 76375c21192362f60428d5f487e36edb9b62c306..6c2face34353d65732bb5d8e4022b5f7b8e0c26b 100644
+--- a/crates/hc-tui/src/app/pane/surface.rs
++++ b/crates/hc-tui/src/app/pane/surface.rs
+@@ -422,6 +422,18 @@ impl Pane {
+         )
+     }
+ 
++    /// An automatic restart must wait even for one buffered human event:
++    /// an opening or unpainted attach cannot flush it during shutdown.
++    pub(crate) fn input_safe_to_restart(&self) -> bool {
++        self.input_backlog().0 == 0
++            && !matches!(&self.state, State::Live(live) if live.out.capacity() != live.out.max_capacity())
++            && self
++                .parked
++                .iter()
++                .all(|p| p.pending_input.is_empty() && p.out.capacity() == p.out.max_capacity())
++            && self.closing.iter().all(|c| c.done.is_finished())
++    }
++
+     /// One-line state for the status row.
+     pub fn status_label(&self, now: Instant) -> String {
+         match &self.state {
+diff --git a/crates/hc-tui/src/app/runtime.rs b/crates/hc-tui/src/app/runtime.rs
+index 058b119cd7315dfb78a63532fee70e47b765f7f5..d9ce0a1f349e335f85e1166c059f9f16290300f7 100644
+--- a/crates/hc-tui/src/app/runtime.rs
++++ b/crates/hc-tui/src/app/runtime.rs
+@@ -3,6 +3,10 @@ use super::wake::{self, WakeKind};
+ use super::*;
+ 
+ impl App {
++    pub(crate) fn enable_managed_restart(&mut self, env: &hc_proto::endpoint::Env) {
++        self.managed_restart = managed_restart::ManagedRestart::from_env(env, Instant::now());
++    }
++
+     /// Draw once the scheduler permits. Backend errors propagate so the
+     /// caller's RAII restores the terminal instead of silently
+     /// continuing a broken frame loop.
+@@ -224,8 +228,42 @@ impl App {
+         let mut consecutive_mouse_turns: u8 = 0;
+         let mut consecutive_key_turns: u8 = 0;
+         let mut backpressure_deadline: Option<Instant> = None;
++        let mut managed = self.managed_restart.take();
++        let mut last_input = Instant::now();
+         while !self.quitting {
+             let now = Instant::now();
++            if let Some(managed) = managed.as_mut()
++                && now >= managed.deadline()
++            {
++                let idle = now.duration_since(last_input) >= std::time::Duration::from_secs(2)
++                    && events.is_empty()
++                    && pending_event.is_none()
++                    && self.deferred_replay.is_empty()
++                    && self.mode == Mode::Normal
++                    && !self.prefix.armed()
++                    && self.open_overlays() == 0
++                    && self.pane_mouse_gesture.is_none()
++                    && self.chrome_drag.is_none()
++                    && self.active_selection_pane().is_none()
++                    && self.machine_login.is_none()
++                    && self.image_read.is_none()
++                    && self.pending_image_targets.is_empty()
++                    && self.outstanding_actions.is_empty()
++                    && self.navigation_command.idle()
++                    && self.pane.input_safe_to_restart()
++                    && self
++                        .observers
++                        .values()
++                        .chain(self.size_leases.values())
++                        .all(pane::Pane::input_safe_to_restart);
++                if let Some(bin) = managed.check(now, idle).await
++                    && events.is_empty()
++                {
++                    self.restart = Some(bin);
++                    self.quitting = true;
++                    break;
++                }
++            }
+             // Bounded admission control: when the active pane's pending human
+             // input queue is near full, briefly prioritize `pane_rx` so
+             // `WriterProgress` drains the queue without losing characters,
+@@ -240,6 +278,10 @@ impl App {
+                 false
+             };
+             let base_wake = self.wake_deadline();
++            let base_wake = match (base_wake, managed.as_ref().map(|m| m.deadline())) {
++                (Some(a), Some(b)) => Some(a.min(b)),
++                (a, b) => a.or(b),
++            };
+             let wake = match (base_wake, backpressure_deadline.filter(|_| pause_events)) {
+                 (Some(a), Some(b)) => Some(a.min(b)),
+                 (a, b) => a.or(b),
+@@ -445,6 +487,8 @@ impl App {
+             if !matches!(kind, WakeKind::Input) {
+                 consecutive_mouse_turns = 0;
+                 consecutive_key_turns = 0;
++            } else {
++                last_input = Instant::now();
+             }
+             self.housekeeping(kind, base_wake, dirty, serviced_pane);
+             // Keep pane geometry synchronized even while host output is busy so
+diff --git a/crates/hc-tui/src/cli.rs b/crates/hc-tui/src/cli.rs
+index c463e93156321ec009fd30f2eeb6dd75dc078a5c..a6f7a170c54986d021cb8d14880cb6c98f51c440 100644
+--- a/crates/hc-tui/src/cli.rs
++++ b/crates/hc-tui/src/cli.rs
+@@ -154,7 +154,10 @@ fn run_installer(dir: Option<PathBuf>) -> u8 {
+ /// Builds the app over the endpoint's real connections and runs it
+ /// until detach. Errors are user-facing strings — a failure leaves the
+ /// terminal restored by the caller's guard.
+-pub async fn run(endpoint: &Endpoint, env: &Env) -> Result<Option<PathBuf>, String> {
++pub async fn run(
++    endpoint: &Endpoint,
++    env: &Env,
++) -> Result<Option<crate::restart::Restart>, String> {
+     // The user's herdr config drives prefix + keybindings, read-only.
+     let config_path = crate::config::config_path();
+     let loaded = crate::config::load(&config_path);
+@@ -215,6 +218,7 @@ pub async fn run(endpoint: &Endpoint, env: &Env) -> Result<Option<PathBuf>, Stri
+         .map_err(|e| format!("host output: {e}"))?;
+ 
+     let mut app = App::new(watcher, open, live, shell, Arc::clone(&probe));
++    app.enable_managed_restart(env);
+ 
+     app.set_operations(rpc);
+     apply_endpoint_app(&mut app, endpoint, env);
+@@ -283,21 +287,38 @@ pub async fn run(endpoint: &Endpoint, env: &Env) -> Result<Option<PathBuf>, Stri
+     drop(guard);
+     crate::app::file_preview_player::shutdown_host_audio_worker();
+     result.map_err(|e| e.to_string())?;
+-    if let Some(error) = app_failure {
+-        return Err(error);
+-    }
++    let restart = finish_shutdown(restart, app_failure)?;
+     if let Some(error) = reader.failure() {
+         return Err(format!("input reader: {error}"));
+     }
+     Ok(restart)
+ }
+ 
++/// A Core restart can close the attach while an idle managed client is
++/// unwinding. Preserve the outer connection and report the shutdown error;
++/// main will revalidate the approval before exec or reopen the client.
++fn finish_shutdown(
++    restart: Option<crate::restart::Restart>,
++    failure: Option<String>,
++) -> Result<Option<crate::restart::Restart>, String> {
++    if let Some(error) = failure {
++        if !restart
++            .as_ref()
++            .is_some_and(crate::restart::Restart::is_managed)
++        {
++            return Err(error);
++        }
++        eprintln!("managed restart: {error}");
++    }
++    Ok(restart)
++}
++
+ /// Resolves `--remote`/`--session` to an endpoint and runs the client.
+ pub async fn run_options(
+     options: &Options,
+     env: &Env,
+     platform: &dyn Platform,
+-) -> Result<Option<PathBuf>, String> {
++) -> Result<Option<crate::restart::Restart>, String> {
+     let endpoint = endpoint::resolve(
+         env,
+         options.session.as_deref(),
+diff --git a/crates/hc-tui/src/cli_tests.rs b/crates/hc-tui/src/cli_tests.rs
+index 2999a9eb3397955fa617a288b7133b5f5e34efdb..7b3eb2417f5f8848c600385038b5012862c7758b 100644
+--- a/crates/hc-tui/src/cli_tests.rs
++++ b/crates/hc-tui/src/cli_tests.rs
+@@ -5,6 +5,26 @@ use crate::test_support::TestDir;
+ use hc_proto::endpoint::{Local, Remote};
+ use std::path::PathBuf;
+ 
++#[test]
++fn managed_restart_survives_core_transport_closing_during_shutdown() {
++    use crate::restart::{Restart, identity};
++    let scratch = TestDir::new("hc-tui-managed-restart-shutdown");
++    let installed = scratch.join("hc-tui");
++    let approved = scratch.join("approved");
++    std::fs::write(&installed, b"fixture").unwrap();
++    std::fs::hard_link(&installed, &approved).unwrap();
++    let restart = Restart::managed(approved.clone(), installed, identity(&approved).unwrap());
++    let failure = "terminal transport closed during shutdown".to_owned();
++    assert_eq!(
++        finish_shutdown(Some(restart), Some(failure.clone()))
++            .unwrap()
++            .unwrap()
++            .program(),
++        approved
++    );
++    assert_eq!(finish_shutdown(None, Some(failure.clone())), Err(failure));
++}
++
+ fn env_with(pairs: &[(&str, &str)]) -> Env {
+     pairs
+         .iter()
+diff --git a/crates/hc-tui/src/core_start.rs b/crates/hc-tui/src/core_start.rs
+index 77ed3f2d9a9d60fb923c0d94d8d3a57a78ad1289..073ffd8289ceb870976247c4cdeb1fca2ee72634 100644
+--- a/crates/hc-tui/src/core_start.rs
++++ b/crates/hc-tui/src/core_start.rs
+@@ -84,6 +84,7 @@ async fn start(local: &Local, hc: &OsStr) -> Option<Notice> {
+         .env_remove("HC_SOCKET")
+         // Never leak a kept-pane token from the parent shell into a spawned core.
+         .env_remove("OSC7577_TOKEN")
++        .env_remove("HC_TUI_MANAGED_RESTART")
+         .stdin(Stdio::null())
+         .stdout(Stdio::null()) // a child's chatter must never reach the TUI
+         .stderr(Stdio::piped());
+diff --git a/crates/hc-tui/src/main.rs b/crates/hc-tui/src/main.rs
+index 359684351075f301677e54c3725ba85091caad67..b3ead94de6a571e0ad119af443f1ef2791434796 100644
+--- a/crates/hc-tui/src/main.rs
++++ b/crates/hc-tui/src/main.rs
+@@ -30,30 +30,39 @@ fn main() -> ExitCode {
+ /// Runs the client. A restart execs the installed binary only after the
+ /// runtime is gone and `run_options` has restored the terminal.
+ fn run_client(options: &Options) -> ExitCode {
+-    let outcome = match tokio::runtime::Builder::new_current_thread()
+-        .enable_all()
+-        .build()
+-    {
+-        Ok(rt) => rt.block_on(run_options(
+-            options,
+-            &hc_proto::endpoint::env_snapshot(),
+-            &hc_proto::endpoint::Sys,
+-        )),
+-        Err(e) => {
+-            eprintln!("error: runtime: {e}");
+-            return ExitCode::FAILURE;
+-        }
+-    };
+-    match outcome {
+-        Ok(None) => ExitCode::SUCCESS,
+-        Ok(Some(bin)) => {
+-            let error = exec_installed(&bin, std::env::args_os().skip(1));
+-            eprintln!("error: restart: {}: {error}", bin.display());
+-            ExitCode::FAILURE
+-        }
+-        Err(message) => {
+-            eprintln!("error: {message}");
+-            ExitCode::FAILURE
+-        }
++    let mut env = hc_proto::endpoint::env_snapshot();
++    loop {
++        let outcome = match tokio::runtime::Builder::new_current_thread()
++            .enable_all()
++            .build()
++        {
++            Ok(rt) => rt.block_on(run_options(options, &env, &hc_proto::endpoint::Sys)),
++            Err(e) => {
++                eprintln!("error: runtime: {e}");
++                return ExitCode::FAILURE;
++            }
++        };
++        return match outcome {
++            Ok(None) => ExitCode::SUCCESS,
++            Ok(Some(restart)) => {
++                if !restart.still_approved() {
++                    continue;
++                }
++                let error = exec_installed(restart.program(), std::env::args_os().skip(1));
++                eprintln!("error: restart: {}: {error}", restart.program().display());
++                if restart.is_managed() {
++                    // Keep the outer terminal usable after an exec failure.
++                    // A fresh attachment can opt in again; avoid an endless
++                    // detach/reopen loop against an unusable executable.
++                    env.remove(std::ffi::OsStr::new("HC_TUI_MANAGED_RESTART"));
++                    continue;
++                }
++                ExitCode::FAILURE
++            }
++            Err(message) => {
++                eprintln!("error: {message}");
++                ExitCode::FAILURE
++            }
++        };
+     }
+ }
+diff --git a/crates/hc-tui/src/restart.rs b/crates/hc-tui/src/restart.rs
+index e2d19d9df9ef5e277f13490c14d3258dc9473138..c7153894feee97c727de736ebd3ff3bff497be39 100644
+--- a/crates/hc-tui/src/restart.rs
++++ b/crates/hc-tui/src/restart.rs
+@@ -4,10 +4,67 @@
+ 
+ use std::ffi::OsString;
+ use std::io;
++use std::os::unix::fs::MetadataExt;
+ use std::os::unix::process::CommandExt;
+-use std::path::Path;
++use std::path::{Path, PathBuf};
+ use std::process::Command;
+ 
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) struct Identity(u64, u64, u64, i64, i64);
++
++pub(crate) fn identity(path: &Path) -> Option<Identity> {
++    let meta = std::fs::symlink_metadata(path).ok()?;
++    meta.is_file().then(|| {
++        Identity(
++            meta.dev(),
++            meta.ino(),
++            meta.size(),
++            meta.mtime(),
++            meta.mtime_nsec(),
++        )
++    })
++}
++
++/// An ordinary installer restart, or a managed restart carrying the exact
++/// approved file identity across graceful shutdown.
++#[derive(Debug, PartialEq, Eq)]
++pub struct Restart {
++    program: PathBuf,
++    approval: Option<(PathBuf, Identity)>,
++}
++
++impl Restart {
++    pub(crate) fn installed(program: PathBuf) -> Self {
++        Self {
++            program,
++            approval: None,
++        }
++    }
++
++    pub(crate) fn managed(program: PathBuf, installed: PathBuf, approved: Identity) -> Self {
++        Self {
++            program,
++            approval: Some((installed, approved)),
++        }
++    }
++
++    pub fn program(&self) -> &Path {
++        &self.program
++    }
++
++    pub fn is_managed(&self) -> bool {
++        self.approval.is_some()
++    }
++
++    /// Shutdown can wait for accepted input to drain. If another update
++    /// replaced or withdrew the approved inode, reopen the existing client.
++    pub fn still_approved(&self) -> bool {
++        self.approval.as_ref().is_none_or(|(installed, approved)| {
++            identity(installed) == Some(*approved) && identity(&self.program) == Some(*approved)
++        })
++    }
++}
++
+ /// Replaces this process with `program`; returns only when `exec` fails.
+ pub fn exec_installed(program: &Path, argv: impl IntoIterator<Item = OsString>) -> io::Error {
+     restart_with(program, argv, |program, argv| {

@@ -14,7 +14,18 @@ navigation without changing default keys or the Core server protocol.
 Drop the patch when upstream supports equivalent source-conditional
 frontend-local routing.
 
-The CLI-only label patch reports `hc-tui 0.1.67+cgraf78.nav.1` while
+Revision 2 adds a managed live restart. A package manager may opt its
+launcher in by setting `HC_TUI_MANAGED_RESTART` to the absolute installed
+`hc-tui` path and atomically publishing a hard link to the verified
+executable at `active/hc-tui` beside it. Idle clients check every ten
+seconds, require the approved link to match the current installed bytes,
+and compare the full patched version before using the native graceful
+detach and exec path. The parent terminal connection and Core sessions
+survive. This patch follows navigation in the recipe to wait for buffered
+navigation input as well as other outstanding actions. Drop it when
+upstream supports an equivalent package-manager-controlled restart.
+
+The CLI-only label patch reports `hc-tui 0.1.67+cgraf78.nav.2` while
 protocol and update comparisons continue to use the upstream version.
 
 ## Check a change
@@ -35,8 +46,8 @@ a verified Zig installer and a Ghostty package-prefetch script under
 `.source/tools/`. Build with Cargo's `--locked` flag and set
 `HC_TUI_BUILD_LABEL` to the plan's `build_label`. All four native targets,
 x86-64 and arm64 on Linux musl and macOS, run the release-mode conditional
-navigation regressions and CLI integration suite. They must discover all
-reviewed navigation tests and the CLI version regression. Linux x86-64
+navigation and managed restart regressions and CLI integration suite. They must discover all
+reviewed navigation and managed restart tests and the CLI version regression. Linux x86-64
 also runs full workspace tests and all-target Clippy. The original locked
 patch was verified with the full suite and Clippy on all four platforms.
 This keeps the native coverage of the carried changes on every release,
