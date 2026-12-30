@@ -92,7 +92,7 @@ jobs:
         if: matrix.platform == 'linux-x86_64'
         working-directory: .source
         run: cargo clippy --locked --release --target "$TARGET" --all-targets -- -D warnings
-      - name: Test native navigation and CLI regressions
+      - name: Test native navigation, managed restart and CLI regressions
         working-directory: .source
         env:
           GIT_CONFIG_NOSYSTEM: '1'
@@ -114,6 +114,11 @@ jobs:
             grep -Fx "app::tests::navigation_command::$name: test" <<< "$tests"
           done
           cargo test --locked --release --target "$TARGET" -p hc-tui --lib navigation_command
+          grep -Fx 'app::managed_restart::tests::compares_full_patched_version: test' <<< "$tests"
+          grep -Fx 'app::managed_restart::tests::activates_only_newer_matching_approved_bytes_when_idle: test' <<< "$tests"
+          grep -Fx 'app::pane::tests::input_bounds_tests::managed_restart_waits_for_one_unpainted_key: test' <<< "$tests"
+          grep -Fx 'cli::tests::managed_restart_survives_core_transport_closing_during_shutdown: test' <<< "$tests"
+          cargo test --locked --release --target "$TARGET" -p hc-tui --lib managed_restart
           tests=$(cargo test --locked --release --target "$TARGET" -p hc-tui --test cli -- --list)
           grep -Fx 'version_prints_name_and_package_version: test' <<< "$tests"
           cargo test --locked --release --target "$TARGET" -p hc-tui --test cli

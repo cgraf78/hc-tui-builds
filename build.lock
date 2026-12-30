@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "release": "v0.1.67-nav.1",
+  "release": "v0.1.67-nav.2",
   "version": "0.1.67",
   "publisher": "cgraf78",
   "rust": "1.101.0",
@@ -18,6 +18,10 @@
     {
       "file": "hc-tui-navigation.patch",
       "sha256": "fc183500fbb6da429792a3518f8fe28a250c0f48844e53fda03701a5932d227a"
+    },
+    {
+      "file": "hc-tui-managed-restart.patch",
+      "sha256": "643071ba02fe17d0e673024147ca393b0a39b96cb3c3d216e5bd6e973d50e430"
     }
   ]
 }

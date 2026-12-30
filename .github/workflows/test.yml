@@ -50,7 +50,7 @@ jobs:
       - name: Fetch locked Ghostty packages
         working-directory: .candidate
         run: tools/fetch-zig-deps.sh zig
-      - name: Test navigation regressions on the candidate
+      - name: Test navigation and managed restart regressions on the candidate
         working-directory: .candidate
         env:
           GIT_CONFIG_NOSYSTEM: '1'
@@ -63,6 +63,11 @@ jobs:
           tests=$(cargo test --locked -p hc-tui --lib -- --list)
           grep -Fx 'app::navigation_command::tests::interprets_only_explicit_normal_exit_codes: test' <<< "$tests"
           cargo test --locked -p hc-tui --lib navigation_command
+          grep -Fx 'app::managed_restart::tests::compares_full_patched_version: test' <<< "$tests"
+          grep -Fx 'app::managed_restart::tests::activates_only_newer_matching_approved_bytes_when_idle: test' <<< "$tests"
+          grep -Fx 'app::pane::tests::input_bounds_tests::managed_restart_waits_for_one_unpainted_key: test' <<< "$tests"
+          grep -Fx 'cli::tests::managed_restart_survives_core_transport_closing_during_shutdown: test' <<< "$tests"
+          cargo test --locked -p hc-tui --lib managed_restart
           tests=$(cargo test --locked -p hc-tui --test cli -- --list)
           grep -Fx 'version_prints_name_and_package_version: test' <<< "$tests"
           cargo test --locked -p hc-tui --test cli
