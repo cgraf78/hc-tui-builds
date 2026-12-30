@@ -1,13 +1,13 @@
 {
   "schema": 1,
-  "release": "v0.1.63-nav.1",
-  "version": "0.1.63",
+  "release": "v0.1.67-nav.1",
+  "version": "0.1.67",
   "publisher": "cgraf78",
   "rust": "1.101.0",
   "zig": "0.16.0",
   "upstream": {
-    "tag": "v0.1.63",
-    "commit": "7a38d24ea95a5c6d95c306ab5fd79dedbedaa0ac",
+    "tag": "v0.1.67",
+    "commit": "385bb431131130d643efd4ec3a79a95132b46823",
     "ghostty": "1e5cdb865807abc990181efb8ebfa9122955cce2"
   },
   "local_patches": [
@@ -17,7 +17,7 @@
     },
     {
       "file": "hc-tui-navigation.patch",
-      "sha256": "b595708b6314e7ee3cdada49b309822316079b8fadd98b2dfec93b0602c46252"
+      "sha256": "fc183500fbb6da429792a3518f8fe28a250c0f48844e53fda03701a5932d227a"
     }
   ]
 }

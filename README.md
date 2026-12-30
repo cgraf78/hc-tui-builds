@@ -14,7 +14,7 @@ navigation without changing default keys or the Core server protocol.
 Drop the patch when upstream supports equivalent source-conditional
 frontend-local routing.
 
-The CLI-only label patch reports `hc-tui 0.1.61+cgraf78.nav.1` while
+The CLI-only label patch reports `hc-tui 0.1.67+cgraf78.nav.1` while
 protocol and update comparisons continue to use the upstream version.
 
 ## Check a change
