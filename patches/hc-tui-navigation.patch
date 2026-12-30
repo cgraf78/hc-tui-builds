@@ -59,18 +59,9 @@ index 14cf438..a8eb908 100644
      }
  
 diff --git a/crates/hc-tui/src/app/key_routing.rs b/crates/hc-tui/src/app/key_routing.rs
-index 849da60..ceafa40 100644
+index d39d30d..9cbfe2d 100644
 --- a/crates/hc-tui/src/app/key_routing.rs
 +++ b/crates/hc-tui/src/app/key_routing.rs
-@@ -26,7 +26,7 @@ pub(super) struct Context {
- }
- 
- impl App {
--    fn key_context(&self) -> Context {
-+    pub(super) fn key_context(&self) -> Context {
-         Context {
-             mode: self.mode.clone(),
-             prefix: self.prefix.armed(),
 @@ -366,6 +366,10 @@ impl App {
                  None
              }
@@ -743,11 +734,11 @@ index d081a78..988fe5e 100644
                  "Unavailable",
                  "Plugin commands need the herdr plugin runtime; hc has none",
 diff --git a/crates/hc-tui/src/app/runtime.rs b/crates/hc-tui/src/app/runtime.rs
-index e081372..4f25001 100644
+index 28f6d56..058b119 100644
 --- a/crates/hc-tui/src/app/runtime.rs
 +++ b/crates/hc-tui/src/app/runtime.rs
-@@ -250,6 +250,11 @@ impl App {
-                     self.on_operation(result);
+@@ -328,6 +328,11 @@ impl App {
+                     self.on_store_event(event);
                      kind = WakeKind::View;
                  },
 +                result = self.navigation_command.result() => {
