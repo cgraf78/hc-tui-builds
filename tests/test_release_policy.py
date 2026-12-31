@@ -139,6 +139,39 @@ class ReleasePolicyTests(unittest.TestCase):
                 [downstream("v0.9.5"), downstream("v0.9.5-pr5457.4")],
             )
 
+    def test_stranded_prerelease_ahead_of_lock_fails_visibly(self):
+        # Manual revision published as a prerelease before the lock
+        # bump: same base, revision past the published full release.
+        with self.assertRaises(release_policy.PolicyError):
+            release_policy.decide(
+                self.plan,
+                upstream("v0.9.5"),
+                [
+                    downstream("v0.9.5-pr5457.5", prerelease=True),
+                    downstream("v0.9.5-pr5457.4"),
+                ],
+            )
+
+    def test_locked_revision_unpublished_resumes(self):
+        plan = copy.deepcopy(self.plan)
+        plan["release"] = "v0.9.5-pr5457.5"
+        for latest in (upstream("v0.9.5"), upstream("v0.9.6")):
+            decision = release_policy.decide(
+                plan, latest, [downstream("v0.9.5-pr5457.4")]
+            )
+            self.assertEqual(decision["action"], "resume")
+            self.assertEqual(decision["release_tag"], "v0.9.5-pr5457.5")
+
+    def test_same_base_delta_rename_is_not_a_regression(self):
+        plan = copy.deepcopy(self.plan)
+        plan["release"] = "v0.9.5-aaa.1"
+        decision = release_policy.decide(
+            plan,
+            upstream("v0.9.5"),
+            [downstream("v0.9.5-aaa.1"), downstream("v0.9.5-pr5457.4")],
+        )
+        self.assertEqual(decision["action"], "none")
+
     def test_draft_downstream_release_does_not_cover(self):
         decision = release_policy.decide(
             self.plan,
