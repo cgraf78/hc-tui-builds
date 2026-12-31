@@ -437,7 +437,7 @@ def verify_upload(plan: dict, dist: Path, release: dict, *, published: bool = Fa
     if (
         release["tagName"] != plan["release"]
         or release["isDraft"] is not (not published)
-        or release["isPrerelease"] is not True
+        or release["isPrerelease"] is not False
         or (published and release.get("isImmutable") is not True)
     ):
         raise BuildError("release state differs from the reviewed recipe")

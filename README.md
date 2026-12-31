@@ -25,7 +25,14 @@ survive. This patch follows navigation in the recipe to wait for buffered
 navigation input as well as other outstanding actions. Drop it when
 upstream supports an equivalent package-manager-controlled restart.
 
-The CLI-only label patch reports `hc-tui 0.1.67+cgraf78.nav.2` while
+Revision 3 carries the same patches as revision 2. It exists so the
+first full (non-prerelease) release is the one consumers float to:
+Dotfiles installs the latest release through Shdeps' native GitHub
+release installer, which follows GitHub's latest-release semantics and
+therefore excludes prereleases. Earlier immutable prereleases stay
+published as history and are never mutated.
+
+The CLI-only label patch reports `hc-tui 0.1.67+cgraf78.nav.3` while
 protocol and update comparisons continue to use the upstream version.
 
 ## Check a change
@@ -90,7 +97,7 @@ cut makes the exact release patch conflict, promote the override hunks
 into the release patch, update its `build.lock` digest, and remove or
 retie the override in the same change as the pin move.
 
-## Publish and choose a build
+## Publish a build
 
 The daily **Auto-release** workflow follows the existing build-recipe
 policy. It checks the latest official upstream stable release and, when no
@@ -100,7 +107,9 @@ the full native build matrix. Only after the candidate passes does it
 atomically fast-forward `main` to the reviewed lock, create the protected tag, and
 publish the verified immutable release. Preview and development builds
 never trigger publication. A moved or unavailable upstream tag is a
-failure, since source replay verifies the exact stable tag.
+failure, since source replay verifies the exact stable tag. Releases are
+full releases, never prereleases, so GitHub's latest release is always
+the newest published build and Dotfiles floats to it on `dot update`.
 
 A patch conflict or build failure leaves the main pin and releases
 untouched. An interruption after promotion resumes from the bot lock
@@ -108,7 +117,8 @@ commit or an existing auto-release tag on main; manual revisions stay
 behind the explicit publish procedure below. The release workflow
 re-verifies an existing immutable release's archives, extracted
 executable digests, and source tree before accepting it as completed.
-These updates do not change consumer installation pins.
+Publishing is the rollout: consumers float to the latest release, so
+there is no consumer pin to adopt afterwards.
 
 To exercise the candidate path without publishing, dispatch **Auto-release**
 with `dry_run`. It builds a candidate, when one is available, and removes
@@ -161,8 +171,15 @@ records the recipe, resulting Git tree, targets, upstream and reported
 CLI versions, archive and extracted-executable SHA-256 checksums.
 `SHA256SUMS` records the archive hashes for ordinary verification.
 
-Publishing does not install anything. Test the packaged client on an
-actual client-to-Core route in a disposable named session, including
-editor split, pane edge, and two-viewer regressions, before selecting a
-consumer pin from the verified manifest. Keep installation and rollback
-in the consumer's established pinned-update workflow.
+Publishing does not install anything by itself; the next consumer
+`dot update` floats to it. Test the packaged client on an actual
+client-to-Core route in a disposable named session, including editor
+split, pane edge, and two-viewer regressions, before publishing a manual
+revision. Rollback is publishing a newer revision on the current base
+carrying the reverted recipe, never replacing a published tag and never
+an older-base release: GitHub's latest pointer is publication order, so
+an older-base publish would regress every floating consumer, and the
+auto-release decision fails visibly on that divergence. If a new
+upstream stable arrives while a manual revision is still unpublished,
+abandon the manual revision; auto-release publishes the new base from
+the same recipe and the stranded manual tag must not be published.

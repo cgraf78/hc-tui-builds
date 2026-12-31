@@ -43,6 +43,30 @@ def downstream_version(tag: str) -> str | None:
     return match.group(1) if match else None
 
 
+DOWNSTREAM_KEY = re.compile(
+    r"v([0-9]+)\.([0-9]+)\.([0-9]+)-([a-z0-9]+(?:[.-][a-z0-9]+)*)\.([0-9]+)"
+)
+
+
+def downstream_key(tag: str) -> tuple | None:
+    """Order a downstream tag by base, delta, and revision.
+
+    None for a tag consumers cannot float to (plain upstream tag,
+    uppercase delta, missing revision): the Dotfiles installer rejects
+    those, so they must never count as coverage or latest.
+    """
+    match = DOWNSTREAM_KEY.fullmatch(tag or "")
+    if not match:
+        return None
+    return (
+        int(match.group(1)),
+        int(match.group(2)),
+        int(match.group(3)),
+        match.group(4),
+        int(match.group(5)),
+    )
+
+
 def expected_assets(version: str) -> set[str]:
     """Return the exact archive names and manifests for this upstream version."""
     return {
@@ -101,14 +125,17 @@ def decide(plan: dict, upstream_latest: dict | None, downstream: list[dict]) -> 
     ``upstream_latest`` is the GitHub "latest release" object for the
     upstream repository (already stable-only by API semantics) or None
     when upstream has no stable release. ``downstream`` is this
-    repository's release list. Published downstream releases carry the
-    prerelease flag by design, so coverage keys on draft state only.
+    repository's release list. Downstream releases are full (never
+    prerelease) so consumers can float to GitHub's latest release;
+    historical prereleases are ignored and never count as coverage.
     """
     locked = parse_version(plan["version"])
     published = [
         release
         for release in downstream
-        if release.get("draft") is False and downstream_version(release.get("tag_name", ""))
+        if release.get("draft") is False
+        and release.get("prerelease") is False
+        and downstream_key(release.get("tag_name", ""))
     ]
     # Integrity is enforced only on releases that could count as coverage
     # (version at or beyond the lock). Ancient superseded releases are
@@ -125,15 +152,57 @@ def decide(plan: dict, upstream_latest: dict | None, downstream: list[dict]) -> 
                 f"published downstream release {release['tag_name']} is missing "
                 "expected assets; reconcile it manually"
             )
-        if release.get("immutable") is not True or release.get("prerelease") is not True:
+        if release.get("immutable") is not True:
             raise PolicyError(
-                f"published downstream release {release['tag_name']} is not an "
-                "immutable prerelease; reconcile it manually"
+                f"published downstream release {release['tag_name']} is not "
+                "immutable; reconcile it manually"
             )
     covered = max(
         (parse_version(downstream_version(release["tag_name"])) for release in published),
         default=None,
     )
+    # GitHub's latest pointer is publication order, and consumers float to
+    # it. A delayed older-base publish would regress latest while coverage
+    # still reads current, so name that divergence instead of going quiet.
+    # The release list arrives newest first, as the API returns it.
+    newest_full = [
+        release
+        for release in downstream
+        if release.get("draft") is False and release.get("prerelease") is False
+    ]
+    if newest_full and downstream_key(newest_full[0].get("tag_name", "")) is None:
+        raise PolicyError(
+            f"latest downstream release {newest_full[0].get('tag_name')} is not a "
+            "delta revision tag; consumers float to latest and cannot install it"
+        )
+    if published:
+        latest_key = downstream_key(published[0]["tag_name"])
+        newest_key = max(downstream_key(release["tag_name"]) for release in published)
+        if latest_key < newest_key:
+            raise PolicyError(
+                f"latest downstream release {published[0]['tag_name']} is older "
+                "than the newest published revision; consumers float to latest, "
+                "so publish a newer revision to move them forward"
+            )
+    # A prerelease of the locked revision (or anything past the last full
+    # release) is invisible to consumers. Fail visibly rather than letting
+    # it strand as a silent resume/no-op.
+    covered_key = max(
+        (downstream_key(release["tag_name"]) for release in published), default=None
+    )
+    for release in downstream:
+        key = downstream_key(release.get("tag_name", ""))
+        if (
+            release.get("draft") is False
+            and release.get("prerelease") is True
+            and key is not None
+            and (release["tag_name"] == plan["release"] or key[:3] > locked)
+            and (covered_key is None or key > covered_key)
+        ):
+            raise PolicyError(
+                f"downstream release {release['tag_name']} is a prerelease; "
+                "consumers float to the latest full release and cannot see it"
+            )
 
     upstream = None
     upstream_tag = None

@@ -3,8 +3,8 @@ name: Auto-release
 # Same policy as the other build recipes: a daily schedule checks the latest official
 # upstream stable release and, when no published downstream release covers
 # it, builds the locked recipe on the new base and publishes it. Preview
-# and development builds never trigger. Publication does not move the
-# Dotfiles fleet pin; adoption stays a separate, deliberate change. The
+# and development builds never trigger. Releases are full releases and
+# Dotfiles floats to the latest one, so publication is the rollout. The
 # Upstream health workflow keeps its separate job: warning when the local
 # patches stop replaying on development HEAD.
 
