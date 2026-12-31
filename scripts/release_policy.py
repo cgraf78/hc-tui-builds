@@ -49,7 +49,11 @@ DOWNSTREAM_KEY = re.compile(
 
 
 def downstream_key(tag: str) -> tuple | None:
-    """Order a downstream tag by base, delta, and revision.
+    """Parse a downstream tag into (base..., delta, revision).
+
+    The delta name carries no order: a renamed delta on the same base
+    is a successor, never an older release, mirroring the consumer
+    downgrade guard. Only base, and revision within one delta, order.
 
     None for a tag consumers cannot float to (plain upstream tag,
     uppercase delta, missing revision): the Dotfiles installer rejects
@@ -177,28 +181,54 @@ def decide(plan: dict, upstream_latest: dict | None, downstream: list[dict]) -> 
         )
     if published:
         latest_key = downstream_key(published[0]["tag_name"])
-        newest_key = max(downstream_key(release["tag_name"]) for release in published)
-        if latest_key < newest_key:
+        regressed = any(
+            (key := downstream_key(release["tag_name"]))[:3] > latest_key[:3]
+            or (
+                key[:3] == latest_key[:3]
+                and key[3] == latest_key[3]
+                and key[4] > latest_key[4]
+            )
+            for release in published
+        )
+        if regressed:
             raise PolicyError(
                 f"latest downstream release {published[0]['tag_name']} is older "
                 "than the newest published revision; consumers float to latest, "
                 "so publish a newer revision to move them forward"
             )
-    # A prerelease of the locked revision (or anything past the last full
-    # release) is invisible to consumers. Fail visibly rather than letting
-    # it strand as a silent resume/no-op.
-    covered_key = max(
-        (downstream_key(release["tag_name"]) for release in published), default=None
-    )
-    for release in downstream:
+    # A prerelease at or past the locked frontier is invisible to
+    # consumers. Fail visibly rather than letting it strand as a silent
+    # resume/no-op. Historical prereleases stay quiet: superseded
+    # revisions below the lock, anything a same-delta full release
+    # covers, and anything a newer full release has moved past.
+    locked_key = downstream_key(plan["release"])
+    for index, release in enumerate(downstream):
         key = downstream_key(release.get("tag_name", ""))
         if (
-            release.get("draft") is False
-            and release.get("prerelease") is True
-            and key is not None
-            and (release["tag_name"] == plan["release"] or key[:3] > locked)
-            and (covered_key is None or key > covered_key)
+            release.get("draft") is not False
+            or release.get("prerelease") is not True
+            or key is None
+            or key[:3] < locked
+            or (
+                locked_key is not None
+                and key[:4] == locked_key[:4]
+                and key[4] < locked_key[4]
+            )
         ):
+            continue
+        covered_by_full = any(
+            (full := downstream_key(other["tag_name"]))[:4] == key[:4]
+            and full[4] >= key[4]
+            for other in published
+        )
+        superseded = any(
+            other.get("draft") is False
+            and other.get("prerelease") is False
+            and downstream_key(other.get("tag_name", ""))
+            and downstream_key(other["tag_name"])[:3] >= key[:3]
+            for other in downstream[:index]
+        )
+        if not covered_by_full and not superseded:
             raise PolicyError(
                 f"downstream release {release['tag_name']} is a prerelease; "
                 "consumers float to the latest full release and cannot see it"
@@ -221,9 +251,18 @@ def decide(plan: dict, upstream_latest: dict | None, downstream: list[dict]) -> 
         upstream_version = match.group(1)
         upstream = parse_version(upstream_version)
 
-    if covered is not None and covered >= locked and (upstream is None or covered >= upstream):
+    # The lock is satisfied only by its own revision (or a newer
+    # same-delta revision, or any newer base) published full. An older
+    # revision covering the base does not publish a manual revision
+    # bump, so that state resumes instead of going quiet.
+    locked_published = locked_key is not None and any(
+        (key := downstream_key(release["tag_name"]))[:3] > locked
+        or (key[:4] == locked_key[:4] and key[4] >= locked_key[4])
+        for release in published
+    )
+    if locked_published and (upstream is None or covered >= upstream):
         return {"action": "none", "reason": "locked version already published downstream"}
-    if covered is None or covered < locked:
+    if not locked_published:
         # The pin already moved but no published release covers it: an
         # interrupted auto-release (or a manual pin bump) left the locked
         # release unpublished. Resume the locked version first, even if
